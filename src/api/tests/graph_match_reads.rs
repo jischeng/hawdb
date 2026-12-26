@@ -418,3 +418,182 @@ fn label_filters_and_returns_read_no_full_records() {
     assert_eq!(reads.full_nodes, 0, "{reads:?}");
     assert_eq!(reads.full_relationships, 0, "{reads:?}");
 }
+
+/// Identity-only comparisons (`f = g`, `f <> g`, `f IN [s, g]`, `f IS NULL`)
+/// and slot-preserving aliased groupings (`WITH f AS person, count(*) AS c`,
+/// `WITH DISTINCT f AS person`) read only the properties later clauses use,
+/// with zero full node reads (#1401, #1484).
+#[test]
+fn identity_comparisons_and_aliased_slot_groupings_read_no_full_records() {
+    // `f = g` where `f` reads `id` and `g` is identity-only (`{}`).
+    let eq_query =
+        format!("{START}MATCH (s)-[:KNOWS]->(f)-[:KNOWS]->(g) WHERE f = g RETURN f.id AS f");
+    let line = last_graph_match(&eq_query);
+    assert!(
+        line.contains(r#"projected_nodes={"f": {"id"}, "g": {}, "s": {}}"#),
+        "{line}"
+    );
+    let reads = check(&eq_query, &["f=Int(3)"], false);
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+
+    // `g IN [s, f]` where `g` reads `id` and `s`, `f` are identity-only.
+    let in_query =
+        format!("{START}MATCH (s)-[:KNOWS]->(f)-[:KNOWS]->(g) WHERE g IN [s, f] RETURN g.id AS g");
+    let line = last_graph_match(&in_query);
+    assert!(
+        line.contains(r#"projected_nodes={"f": {}, "g": {"id"}, "s": {}}"#),
+        "{line}"
+    );
+    let reads = check(&in_query, &["g=Int(3)"], false);
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+
+    // Slotted aliased aggregation `WITH f AS person, count(*) AS c RETURN person.name, c`:
+    // 1) Through GraphMatchExec (`match_reads.rs`): downstream `person.name`
+    //    propagates back to `f` (`{"name"}`), skipping `bio`.
+    let aliased_agg_match = format!(
+        "{START}MATCH (s)-[:KNOWS]->(f)<-[:HAS_CREATOR]-(m) \
+         WITH f AS person, count(m) AS c RETURN person.name AS name, c"
+    );
+    let line = last_graph_match(&aliased_agg_match);
+    assert!(line.contains(r#""f": {"name"}"#), "{line}");
+    let reads = check(
+        &aliased_agg_match,
+        &[
+            r#"name=String("p2"), c=Int(2)"#,
+            r#"name=String("p3"), c=Int(2)"#,
+        ],
+        false,
+    );
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+
+    // 2) Through AdjacencyExpandExec (`plan_analysis.rs`): same zero full-node
+    //    reads on the out-of-core store.
+    let aliased_agg_expand = "MATCH (a:Person {id: 1})-[:KNOWS]->(f:Person)<-[:HAS_CREATOR]-(m) \
+                              WITH f AS person, count(m) AS c RETURN person.name AS name, c";
+    for (mut db, path) in stores() {
+        let plan = db
+            .explain_query(aliased_agg_expand)
+            .unwrap()
+            .physical_plan
+            .explain(0);
+        assert!(plan.contains("AdjacencyExpandExec"), "{plan}");
+        assert!(plan.contains("graph_keys=slots"), "{plan}");
+        let (actual, run_reads) = run(&mut db, aliased_agg_expand, &BTreeMap::new());
+        assert_eq!(
+            sorted(actual),
+            expected(&[
+                r#"name=String("p2"), c=Int(2)"#,
+                r#"name=String("p3"), c=Int(2)"#,
+            ])
+        );
+        assert_eq!(run_reads.full_nodes, 0, "{run_reads:?}");
+        drop(db);
+        if let Some(path) = path {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    // Slotted aliased WITH DISTINCT `WITH DISTINCT f AS person RETURN person.name`.
+    let aliased_distinct = format!(
+        "{START}MATCH (s)-[:KNOWS*1..2]->(f:Person) \
+         WHERE NOT s = f WITH DISTINCT f AS person RETURN person.name AS name"
+    );
+    let line = last_graph_match(&aliased_distinct);
+    assert!(line.contains(r#""s": {}"#), "{line}");
+    assert!(line.contains(r#""f": {"name"}"#), "{line}");
+    let reads = check(
+        &aliased_distinct,
+        &[
+            r#"name=String("p2")"#,
+            r#"name=String("p3")"#,
+            r#"name=String("p4")"#,
+        ],
+        false,
+    );
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+
+    // Constant non-map `Predicate::ExpressionIn` (`WHERE f IN []`, `[null]`, `[1, 2]`)
+    // and `WHERE f = 1` must also prune `f` and read zero full nodes.
+    for filter in ["f IN []", "f IN [null]", "f IN [1, 2]", "f = 1"] {
+        let query = format!("{START}MATCH (s)-[:KNOWS]->(f) WHERE {filter} RETURN f.name AS name");
+        let reads = check(&query, &[], false);
+        assert_eq!(reads.full_nodes, 0, "{filter}: {reads:?}");
+    }
+
+    // Duplicate group-key aliases (`WITH f AS p, f AS q, count(m) AS c`)
+    // merge demand from both aliases (`id` + `name`) and skip unused `bio`.
+    let dup_alias = format!(
+        "{START}MATCH (s)-[:KNOWS]->(f)<-[:HAS_CREATOR]-(m) \
+         WITH f AS p, f AS q, count(m) AS c RETURN p.id AS pid, q.name AS qname, c"
+    );
+    let line = last_graph_match(&dup_alias);
+    assert!(line.contains(r#""f": {"id", "name"}"#), "{line}");
+    let reads = check(
+        &dup_alias,
+        &[
+            r#"pid=Int(2), qname=String("p2"), c=Int(2)"#,
+            r#"pid=Int(3), qname=String("p3"), c=Int(2)"#,
+        ],
+        false,
+    );
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+
+    // Slotted aliased grouping followed by `AdjacencyExpandExec` + `x IN [p, q]`
+    // propagates demand through the expand and aggregate to the inner GraphMatchExec.
+    let chained_in = format!(
+        "{START}MATCH (s)-[:KNOWS]->(f)-[:KNOWS]->(g) \
+         WITH f AS p, g AS q, count(*) AS c \
+         MATCH (p)-[:KNOWS]->(x) WHERE x IN [p, q] \
+         RETURN p.id AS pid, x.id AS xid, c"
+    );
+    let reads = check(
+        &chained_in,
+        &[
+            "pid=Int(2), xid=Int(4), c=Int(1)",
+            "pid=Int(3), xid=Int(3), c=Int(1)",
+        ],
+        false,
+    );
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+
+    // Relationship identity comparisons (`r1 <> r2`, `r1 IN [r1, r2]`) and
+    // aliased slotted relationship grouping (`WITH r AS rel, count(*) AS c`)
+    // read zero full relationships and zero full nodes.
+    let rel_identity = format!(
+        "{START}MATCH (s)-[r1:LIKES]->(m1), (s)-[r2:LIKES]->(m2) \
+         WHERE r1 <> r2 AND r1 IN [r1, r2] \
+         RETURN m1.id AS m1, m2.id AS m2"
+    );
+    let line = last_graph_match(&rel_identity);
+    assert!(
+        line.contains(r#"projected_relationships={"r1": {}, "r2": {}}"#),
+        "{line}"
+    );
+    let reads = check(
+        &rel_identity,
+        &[
+            r#"m1=String("m1"), m2=String("m3")"#,
+            r#"m1=String("m3"), m2=String("m1")"#,
+        ],
+        false,
+    );
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+    assert_eq!(reads.full_relationships, 0, "{reads:?}");
+
+    let rel_aliased_agg = format!(
+        "{START}MATCH (s)-[r:LIKES]->(m) \
+         WITH r AS rel, count(m) AS c RETURN rel.weight AS w, c"
+    );
+    let line = last_graph_match(&rel_aliased_agg);
+    assert!(
+        line.contains(r#"projected_relationships={"r": {"weight"}}"#),
+        "{line}"
+    );
+    let reads = check(
+        &rel_aliased_agg,
+        &["w=Int(2), c=Int(1)", "w=Int(5), c=Int(1)"],
+        false,
+    );
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+    assert_eq!(reads.full_relationships, 0, "{reads:?}");
+}

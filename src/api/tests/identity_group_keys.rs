@@ -258,3 +258,183 @@ fn writes_cannot_feed_a_grouping_in_the_same_statement() {
         assert!(db.query(query).is_err(), "{query}");
     }
 }
+
+/// Aliased slot groupings (including swapped names and relationship aliases)
+/// propagate downstream property demand back to their source variables and
+/// match the map-column plans on both resident and out-of-core stores (#1484).
+#[test]
+fn aliased_slotted_groupings_match_map_column_plans() {
+    const ALIASED: &[(&str, &str)] = &[
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b) WITH a AS p, count(*) AS c RETURN p.name AS name, p.age AS age, c",
+            "graph_keys=slots",
+        ),
+        (
+            "MATCH (a:Person)-[r:LIKES]->(b) WITH r AS rel, count(*) AS c RETURN rel.weight AS w, id(rel) AS i, c",
+            "graph_keys=slots",
+        ),
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b) WITH DISTINCT b AS f, a AS g RETURN f.name AS fn, g.age AS ga",
+            "graph_keys=distinct_slots",
+        ),
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b) WITH DISTINCT a AS b, b AS a RETURN a.name AS an, b.age AS ba",
+            "graph_keys=distinct_slots",
+        ),
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b) WITH a AS f, a AS g, count(*) AS c RETURN f.name AS fn, g.age AS ga, c",
+            "graph_keys=slots",
+        ),
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b) WITH DISTINCT a AS f, a AS g RETURN f.name AS fn, g.age AS ga",
+            "graph_keys=distinct_slots",
+        ),
+        (
+            "MATCH (a:Person) OPTIONAL MATCH (a)-[:LIKES]->(b:Person) \
+             WITH a AS p, b AS liked, count(*) AS c \
+             RETURN p.name AS pname, liked IS NULL AS is_null, p = liked AS self_like, \
+             p IN [p, liked] AS in_self, c",
+            "graph_keys=slots",
+        ),
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a AS f, b AS g, count(*) AS c \
+             MATCH (f)-[:KNOWS]->(x:Person) WHERE x IN [f, g] \
+             RETURN f.name AS fn, g.name AS gn, x.name AS xn, c",
+            "graph_keys=slots",
+        ),
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, b, count(*) + 1 AS c \
+             MATCH (a)-[r:LIKES]->(b) RETURN a.name AS an, b.name AS bn, r.weight AS w, c",
+            "graph_keys=slots",
+        ),
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, b, count(*) + 1 AS c \
+             OPTIONAL MATCH (a)-[r:LIKES]->(b) RETURN a.name AS an, r.weight AS w, c",
+            "graph_keys=slots",
+        ),
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, b, count(*) + 1 AS c \
+             OPTIONAL MATCH (a)-[r:LIKES]->(b) RETURN a.name AS an, b.name AS bn, r.weight AS w, c",
+            "graph_keys=slots",
+        ),
+        (
+            "MATCH (a:Person)-[r:LIKES]->(b:Person) WITH a, r, count(*) + 1 AS c \
+             MATCH (a)-[r]->(x:Person) RETURN a.name AS an, x.name AS xn, c",
+            "graph_keys=slots",
+        ),
+    ];
+    let statements = statements(1);
+    for out_of_core in [false, true] {
+        let (mut current, current_path) = open(&statements, out_of_core);
+        let (mut legacy, legacy_path) = open(&statements, out_of_core);
+        for (query, mode) in ALIASED {
+            let context = format!("out_of_core {out_of_core}: {query}");
+            let plan = current
+                .explain_query(query)
+                .unwrap()
+                .physical_plan
+                .explain(0);
+            assert!(plan.contains(mode), "{context}:\n{plan}");
+            let mut actual = rows(&mut current, query);
+            let mut expected = hawdb_plan_cypher::with_legacy_graph_group_keys(|| {
+                let plan = legacy
+                    .explain_query(query)
+                    .unwrap()
+                    .physical_plan
+                    .explain(0);
+                assert!(!plan.contains("graph_keys="), "{context}:\n{plan}");
+                rows(&mut legacy, query)
+            });
+            actual.sort();
+            expected.sort();
+            assert!(!expected.is_empty(), "{context}");
+            assert_eq!(actual, expected, "{context}");
+        }
+        drop((current, legacy));
+        for path in [current_path, legacy_path].into_iter().flatten() {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+}
+
+/// Forced-spill execution of aliased slot-preserving `AggregateExec` with
+/// projected nodes (`bio` pruned, only `name` read) must spill, round-trip
+/// through `compact.rs`, match the unspilled reference, and read zero full nodes.
+#[test]
+fn aliased_slotted_grouping_forced_spill_preserves_projected_nodes() {
+    let stmts = statements(2);
+    let query = "MATCH (a:Person)-[:KNOWS]->(b:Person) \
+                 WITH a AS f, count(*) AS c RETURN f.name AS name, c";
+
+    let (mut reference_db, _) = open(&stmts, false);
+    let mut expected = rows(&mut reference_db, query);
+    expected.sort();
+    assert!(!expected.is_empty());
+
+    let store_path = unique_test_dir("identity_group_keys_spill_store");
+    let spill_path = unique_test_dir("identity_group_keys_spill_tmp");
+    {
+        let mut db = Database::open(&store_path).unwrap();
+        for stmt in &stmts {
+            db.query(stmt).unwrap();
+        }
+        db.checkpoint().unwrap();
+    }
+    let db = Database::open_with_config(
+        &store_path,
+        DatabaseConfig {
+            storage_residency_mode: hawdb_storage::config::StorageResidencyMode::OutOfCore,
+            execution_memory: crate::executor::ExecutionMemoryConfig {
+                blocking_operator_bytes: std::num::NonZeroUsize::new(2048).unwrap(),
+                spill_directory: spill_path.clone(),
+                min_spill_free_bytes: std::num::NonZeroU64::MIN,
+                ..crate::executor::ExecutionMemoryConfig::default()
+            },
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+
+    let plan = db.explain_query(query).unwrap().physical_plan.explain(0);
+    assert!(plan.contains("graph_keys=slots"), "{plan}");
+
+    let before = hawdb_storage::store::record_reads_for_test();
+    let profiled = db
+        .begin_read_transaction()
+        .unwrap()
+        .query_request_profiled(crate::QueryRequest::new(query))
+        .unwrap();
+    let reads = hawdb_storage::store::record_reads_for_test().since(before);
+
+    assert!(
+        profiled
+            .execution_profile
+            .blocking_operator_memory_reports
+            .iter()
+            .any(|report| report.operator == "AggregateExec" && report.spilled_bytes > 0),
+        "expected AggregateExec to spill: {:?}",
+        profiled.execution_profile.blocking_operator_memory_reports
+    );
+    assert_eq!(
+        reads.full_nodes, 0,
+        "aliased slotted spill should read zero full nodes: {reads:?}"
+    );
+
+    let mut actual: Vec<String> = profiled
+        .output
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|(k, v)| format!("{k}={v:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .collect();
+    actual.sort();
+    assert_eq!(actual, expected);
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&store_path);
+    let _ = std::fs::remove_dir_all(&spill_path);
+}

@@ -18,11 +18,11 @@
 use crate::memory_ledger::QueryMemoryAccount;
 use crate::pipeline::{runtime_checkpoint, BindingBatch};
 use crate::store::GraphExecutionRead;
-use hawdb_core::{Catalog, HawDBError, IndexKind, Result, RuntimeTaskContext};
+use hawdb_core::{Catalog, HawDBError, IndexKind, Result, RuntimeTaskContext, Value};
 use hawdb_plan_cypher::{
     AggregateFunction, AggregateTarget, GraphEntityKind, GraphGroupKeys, GraphMatchNode,
     GraphMatchProgram, GraphMatchStep, NodeProjectionAccess, PhysicalPlan, PlanChildren, Predicate,
-    Projection, ProjectionExpression, SortItem, SortKey,
+    Projection, ProjectionExpression, ScalarBinaryOp, SortItem, SortKey,
 };
 use hawdb_storage_contracts::read_view::{
     AdmittedNodeRead, AdmittedRelationshipRead, ControlledGraphReadAllocator,
@@ -75,6 +75,19 @@ impl Demand {
                     }
                 }
             }
+        }
+    }
+
+    fn propagate_need(&mut self, variable: &str, need: Option<&Need>) {
+        match need {
+            None => self.identity(variable),
+            Some(Need::Properties(properties)) => {
+                self.identity(variable);
+                for property in properties {
+                    self.property(variable, property);
+                }
+            }
+            Some(Need::Whole) => self.whole(variable),
         }
     }
 
@@ -494,7 +507,8 @@ pub(crate) fn hydrate_deferred_batch(
 /// never returns native `GraphSlots` directly to an external caller.
 fn returns_values(plan: &PhysicalPlan) -> bool {
     match plan {
-        PhysicalPlan::ProjectExec { .. } | PhysicalPlan::AggregateExec { .. } => true,
+        PhysicalPlan::ProjectExec { .. } => true,
+        PhysicalPlan::AggregateExec { graph_keys, .. } => !graph_keys.retains_slots(),
         PhysicalPlan::LimitExec { input, .. }
         | PhysicalPlan::DistinctExec { input }
         | PhysicalPlan::SortExec { input, .. }
@@ -923,16 +937,29 @@ fn analyze_demand(
         PhysicalPlan::AggregateExec {
             group_keys,
             items,
+            graph_keys,
             input,
-            ..
         } => {
+            let mut input_demand = Demand::default();
             for key in group_keys {
-                expression_demand(&key.expression, &mut demand);
+                if graph_keys.retains_slots()
+                    && let ProjectionExpression::Variable { variable } = &key.expression
+                {
+                    input_demand.propagate_need(variable, demand.0.get(&key.name));
+                } else {
+                    expression_demand(&key.expression, &mut input_demand);
+                }
             }
             for item in items {
-                aggregate_demand(item.function, &item.target, &mut demand);
+                aggregate_demand(item.function, &item.target, &mut input_demand);
             }
-            analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
+            analyze_demand(
+                input,
+                input_demand,
+                has_deferred_ancestor,
+                true,
+                annotations,
+            );
         }
         PhysicalPlan::FilterExec { predicate, input } => {
             predicate_demand(predicate, &mut demand);
@@ -1069,6 +1096,7 @@ fn analyze_demand(
             target_variable,
             min_hops,
             max_hops,
+            optional,
             input,
             ..
         } => {
@@ -1079,24 +1107,33 @@ fn analyze_demand(
                     .insert(plan_ptr(plan), target_props);
             }
             // One-hop named relationship properties needed by upstream + own pattern.
-            if let Some(rel_var) = rel_variable
-                && *min_hops == 1
-                && *max_hops == 1
-            {
-                let mut rel_demand = demand.clone();
-                for prop in rel_properties.keys() {
-                    rel_demand.property(rel_var, prop);
+            if let Some(rel_var) = rel_variable {
+                if *min_hops == 1 && *max_hops == 1 {
+                    let mut rel_demand = demand.clone();
+                    for prop in rel_properties.keys() {
+                        rel_demand.property(rel_var, prop);
+                    }
+                    if let Some(rel_props) = rel_demand.projection(rel_var) {
+                        annotations
+                            .rel_property_projections
+                            .insert(plan_ptr(plan), rel_props);
+                    }
+                    if !*optional && rel_var != source_variable {
+                        demand.0.remove(rel_var);
+                    }
                 }
-                if let Some(rel_props) = rel_demand.projection(rel_var) {
-                    annotations
-                        .rel_property_projections
-                        .insert(plan_ptr(plan), rel_props);
-                }
-                demand.0.remove(rel_var);
+                // Keep any already-bound relationship slot alive across
+                // intervening `ProjectExec` pruning so `bound_relationship_id`
+                // and NULL constraints stay enforced.
+                demand.identity(rel_var);
             }
-            if target_variable != source_variable {
+            if !*optional && target_variable != source_variable {
                 demand.0.remove(target_variable);
             }
+            // Keep any already-bound target slot alive across intervening
+            // `ProjectExec` pruning so `bound_target_id` and NULL constraints
+            // stay enforced.
+            demand.identity(target_variable);
             demand.identity(source_variable);
             analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
         }
@@ -1544,16 +1581,28 @@ fn predicate_demand(predicate: &Predicate, demand: &mut Demand) {
             variable, property, ..
         } => demand.property(variable, property),
         Predicate::ExpressionEq { expression, value }
-        | Predicate::ExpressionNotEq { expression, value }
-        | Predicate::ExpressionCompare {
+        | Predicate::ExpressionNotEq { expression, value } => {
+            identity_equality_demand(expression, value, demand);
+        }
+        Predicate::ExpressionCompare {
             expression, value, ..
         }
         | Predicate::ExpressionContains { expression, value } => {
             expression_demand(expression, demand);
             expression_demand(value, demand);
         }
-        Predicate::ExpressionRegexMatch { expression, .. }
-        | Predicate::ExpressionIn { expression, .. } => expression_demand(expression, demand),
+        Predicate::ExpressionRegexMatch { expression, .. } => {
+            expression_demand(expression, demand);
+        }
+        Predicate::ExpressionIn { expression, values } => {
+            if let ProjectionExpression::Variable { variable } = expression
+                && !values.iter().any(|value| matches!(value, Value::Map(_)))
+            {
+                demand.identity(variable);
+            } else {
+                expression_demand(expression, demand);
+            }
+        }
     }
 }
 
@@ -1625,6 +1674,46 @@ fn expression_demand(expression: &ProjectionExpression, demand: &mut Demand) {
                 expression_demand(argument, demand);
             }
         }
+        ProjectionExpression::IsNull {
+            expression: inner, ..
+        } => match inner.as_ref() {
+            ProjectionExpression::Variable { variable } => demand.identity(variable),
+            other => expression_demand(other, demand),
+        },
+        ProjectionExpression::Binary { left, op, right } => match op {
+            ScalarBinaryOp::Eq | ScalarBinaryOp::NotEq => {
+                identity_equality_demand(left, right, demand);
+            }
+            ScalarBinaryOp::In => {
+                identity_in_demand(left, right, demand);
+            }
+            _ => {
+                expression_demand(left, demand);
+                expression_demand(right, demand);
+            }
+        },
+        ProjectionExpression::Case {
+            operand: Some(operand),
+            branches,
+            otherwise,
+        } if matches!(operand.as_ref(), ProjectionExpression::Variable { .. })
+            && branches
+                .iter()
+                .all(|(condition, _)| is_identity_or_non_map_literal(condition)) =>
+        {
+            if let ProjectionExpression::Variable { variable } = operand.as_ref() {
+                demand.identity(variable);
+            }
+            for (condition, result) in branches {
+                if let ProjectionExpression::Variable { variable } = condition {
+                    demand.identity(variable);
+                }
+                expression_demand(result, demand);
+            }
+            if let Some(otherwise) = otherwise {
+                expression_demand(otherwise, demand);
+            }
+        }
         ProjectionExpression::Coalesce(_)
         | ProjectionExpression::VectorDistance { .. }
         | ProjectionExpression::JsonValue { .. }
@@ -1632,9 +1721,7 @@ fn expression_demand(expression: &ProjectionExpression, demand: &mut Demand) {
         | ProjectionExpression::Left { .. }
         | ProjectionExpression::Lower(_)
         | ProjectionExpression::Case { .. }
-        | ProjectionExpression::Binary { .. }
         | ProjectionExpression::Not(_)
-        | ProjectionExpression::IsNull { .. }
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
@@ -1653,6 +1740,84 @@ fn expression_demand(expression: &ProjectionExpression, demand: &mut Demand) {
                 expression_demand(child, demand);
                 true
             });
+        }
+    }
+}
+
+fn is_identity_or_null(expression: &ProjectionExpression) -> bool {
+    matches!(
+        expression,
+        ProjectionExpression::Variable { .. } | ProjectionExpression::Literal(Value::Null)
+    )
+}
+
+fn is_identity_or_non_map_literal(expression: &ProjectionExpression) -> bool {
+    match expression {
+        ProjectionExpression::Variable { .. } => true,
+        ProjectionExpression::Literal(value) => !matches!(value, Value::Map(_)),
+        _ => false,
+    }
+}
+
+fn identity_equality_demand(
+    left: &ProjectionExpression,
+    right: &ProjectionExpression,
+    demand: &mut Demand,
+) {
+    match (left, right) {
+        (
+            ProjectionExpression::Variable { variable: left },
+            ProjectionExpression::Variable { variable: right },
+        ) => {
+            demand.identity(left);
+            demand.identity(right);
+        }
+        (ProjectionExpression::Variable { variable }, ProjectionExpression::Literal(value))
+        | (ProjectionExpression::Literal(value), ProjectionExpression::Variable { variable })
+            if !matches!(value, Value::Map(_)) =>
+        {
+            demand.identity(variable);
+        }
+        _ => {
+            expression_demand(left, demand);
+            expression_demand(right, demand);
+        }
+    }
+}
+
+fn identity_in_demand(
+    left: &ProjectionExpression,
+    right: &ProjectionExpression,
+    demand: &mut Demand,
+) {
+    match (left, right) {
+        (left, ProjectionExpression::List(elements))
+            if is_identity_or_null(left) && elements.iter().all(is_identity_or_non_map_literal) =>
+        {
+            if let ProjectionExpression::Variable { variable } = left {
+                demand.identity(variable);
+            }
+            for element in elements {
+                if let ProjectionExpression::Variable { variable } = element {
+                    demand.identity(variable);
+                }
+            }
+        }
+        (
+            ProjectionExpression::Variable { variable },
+            ProjectionExpression::Literal(Value::Null),
+        ) => {
+            demand.identity(variable);
+        }
+        (
+            ProjectionExpression::Variable { variable },
+            ProjectionExpression::Literal(Value::List(values)),
+        ) if !values.iter().any(|value| matches!(value, Value::Map(_))) => {
+            demand.identity(variable);
+        }
+        _ => {
+            expression_demand(left, demand);
+            expression_demand(right, demand);
         }
     }
 }
@@ -1964,5 +2129,602 @@ mod stacksafe_tests {
             })
             .unwrap();
         handle.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod identity_demand_tests {
+    use super::*;
+    use crate::batch::tests::store::ReadFixture;
+    use hawdb_plan_cypher::{Aggregation, SortDirection, VectorIndexScan};
+
+    fn var(name: &str) -> ProjectionExpression {
+        ProjectionExpression::Variable {
+            variable: name.to_string(),
+        }
+    }
+
+    fn prop(variable: &str, property: &str) -> ProjectionExpression {
+        ProjectionExpression::Property {
+            variable: variable.to_string(),
+            property: property.to_string(),
+        }
+    }
+
+    #[test]
+    fn identity_comparisons_prune_scan_properties_and_preserve_deferred_hydration() {
+        let catalog = Catalog::default();
+        let store = ReadFixture::default();
+
+        // ProjectExec([a.name]) -> FilterExec(a = b AND a IN [b, NULL]) -> Cartesian(Seq(a), Seq(b))
+        let plan = PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                expression: prop("a", "name"),
+                name: "name".into(),
+            }],
+            input: Box::new(PhysicalPlan::FilterExec {
+                predicate: Predicate::And(vec![
+                    Predicate::ExpressionEq {
+                        expression: var("a"),
+                        value: var("b"),
+                    },
+                    Predicate::ExpressionEq {
+                        expression: ProjectionExpression::Binary {
+                            left: Box::new(var("a")),
+                            op: ScalarBinaryOp::In,
+                            right: Box::new(ProjectionExpression::List(vec![
+                                var("b"),
+                                ProjectionExpression::Literal(Value::Null),
+                            ])),
+                        },
+                        value: ProjectionExpression::Literal(Value::Bool(true)),
+                    },
+                ]),
+                input: Box::new(PhysicalPlan::NodeCartesianProductExec {
+                    left: Box::new(PhysicalPlan::SeqNodeScan {
+                        variable: "a".into(),
+                        label: "Person".into(),
+                    }),
+                    right: Box::new(PhysicalPlan::SeqNodeScan {
+                        variable: "b".into(),
+                        label: "Person".into(),
+                    }),
+                }),
+            }),
+        };
+        let ann = PlanMemoryAnnotations::analyze(&plan, &catalog, &store, true);
+        let PhysicalPlan::ProjectExec { input: filter, .. } = &plan else {
+            unreachable!()
+        };
+        let PhysicalPlan::FilterExec { input: cart, .. } = filter.as_ref() else {
+            unreachable!()
+        };
+        let PhysicalPlan::NodeCartesianProductExec { left, right } = cart.as_ref() else {
+            unreachable!()
+        };
+        assert_eq!(
+            ann.node_property_projection(left),
+            Some(&BTreeSet::from(["name".to_string()]))
+        );
+        assert_eq!(ann.node_property_projection(right), Some(&BTreeSet::new()));
+
+        // TopNExec -> ProjectExec([a = b AS same, a.bio AS bio]) -> Cartesian(Seq(a), Seq(b)):
+        // `a = b` must not force `a` whole, so `a.bio` stays deferred until post-TopN hydration.
+        let topn_plan = PhysicalPlan::TopNExec {
+            items: vec![SortItem {
+                key: SortKey::Property {
+                    variable: "a".into(),
+                    property: "rank".into(),
+                },
+                direction: SortDirection::Desc,
+            }],
+            offset: 0,
+            limit: 5,
+            input: Box::new(PhysicalPlan::ProjectExec {
+                items: vec![
+                    Projection {
+                        expression: ProjectionExpression::Binary {
+                            left: Box::new(var("a")),
+                            op: ScalarBinaryOp::Eq,
+                            right: Box::new(var("b")),
+                        },
+                        name: "same".into(),
+                    },
+                    Projection {
+                        expression: prop("a", "bio"),
+                        name: "bio".into(),
+                    },
+                ],
+                input: Box::new(PhysicalPlan::NodeCartesianProductExec {
+                    left: Box::new(PhysicalPlan::SeqNodeScan {
+                        variable: "a".into(),
+                        label: "Person".into(),
+                    }),
+                    right: Box::new(PhysicalPlan::SeqNodeScan {
+                        variable: "b".into(),
+                        label: "Person".into(),
+                    }),
+                }),
+            }),
+        };
+        let topn_ann = PlanMemoryAnnotations::analyze(&topn_plan, &catalog, &store, true);
+        let deferred = topn_ann
+            .deferred_hydration(&topn_plan)
+            .expect("a.bio must be deferred across TopN when `a = b` is identity-only");
+        assert_eq!(
+            deferred.nodes.get("a"),
+            Some(&Some(BTreeSet::from(["bio".to_string()])))
+        );
+        let PhysicalPlan::TopNExec { input: proj, .. } = &topn_plan else {
+            unreachable!()
+        };
+        let PhysicalPlan::ProjectExec { input: cart, .. } = proj.as_ref() else {
+            unreachable!()
+        };
+        let PhysicalPlan::NodeCartesianProductExec { left, right } = cart.as_ref() else {
+            unreachable!()
+        };
+        assert_eq!(
+            topn_ann.node_property_projection(left),
+            Some(&BTreeSet::from(["rank".to_string()]))
+        );
+        assert_eq!(
+            topn_ann.node_property_projection(right),
+            Some(&BTreeSet::new())
+        );
+    }
+
+    #[test]
+    fn slotted_aggregate_propagates_alias_demand_to_seed_vector_and_lookup_scans() {
+        let catalog = Catalog::default();
+        let store = ReadFixture::default();
+
+        let count_star = Aggregation {
+            function: AggregateFunction::Count,
+            target: AggregateTarget::All,
+            distinct: false,
+            name: "cnt".into(),
+        };
+
+        let wrap = |scan: PhysicalPlan, graph_keys: GraphGroupKeys| PhysicalPlan::ProjectExec {
+            items: vec![
+                Projection {
+                    expression: prop("f", "title"),
+                    name: "title".into(),
+                },
+                Projection {
+                    expression: ProjectionExpression::Column("cnt".into()),
+                    name: "cnt".into(),
+                },
+            ],
+            input: Box::new(PhysicalPlan::AggregateExec {
+                group_keys: vec![Projection {
+                    expression: var("n"),
+                    name: "f".into(),
+                }],
+                items: vec![count_star.clone()],
+                graph_keys,
+                input: Box::new(scan),
+            }),
+        };
+
+        fn extract_scan(plan: &PhysicalPlan) -> &PhysicalPlan {
+            let PhysicalPlan::ProjectExec { input: agg, .. } = plan else {
+                unreachable!()
+            };
+            let PhysicalPlan::AggregateExec { input: scan, .. } = agg.as_ref() else {
+                unreachable!()
+            };
+            scan.as_ref()
+        }
+
+        // 1. GraphSeedScan under Slots vs Values.
+        let seed_scan = || PhysicalPlan::GraphSeedScan {
+            query_parameter: "q".into(),
+            label: "Doc".into(),
+            variable: "n".into(),
+            score_column: "score".into(),
+            top_k: 8,
+            node_visibility_predicate: None,
+        };
+        let seed_slots = wrap(seed_scan(), GraphGroupKeys::Slots);
+        let ann = PlanMemoryAnnotations::analyze(&seed_slots, &catalog, &store, true);
+        let props = ann
+            .node_property_projection(extract_scan(&seed_slots))
+            .expect("GraphSeedScan projected under Slots");
+        assert!(props.contains("title"));
+        assert!(!props.contains("bio"));
+        for scored in crate::graph_seed::SCORED_PROPERTIES {
+            assert!(props.contains(*scored));
+        }
+
+        let seed_values = wrap(seed_scan(), GraphGroupKeys::Values);
+        let ann = PlanMemoryAnnotations::analyze(&seed_values, &catalog, &store, true);
+        assert_eq!(
+            ann.node_property_projection(extract_scan(&seed_values)),
+            None
+        );
+
+        // 2. VectorIndexScan under DistinctSlots vs Values.
+        let vector_scan = || {
+            PhysicalPlan::VectorIndexScan(Box::new(VectorIndexScan {
+                metric: Some(hawdb_core::VectorDistance::Cosine),
+                index: "docs_vec".into(),
+                embedding_parameter: "q".into(),
+                candidate_limit: 8,
+                top_k: 8,
+                variable: "n".into(),
+                distance_column: "distance".into(),
+                node_visibility_predicate: None,
+                mode: hawdb_core::VectorIndexQueryMode::AnnWindow,
+                eligible_variable: None,
+                max_work: 0,
+                input: None,
+            }))
+        };
+        let vec_slots = wrap(vector_scan(), GraphGroupKeys::DistinctSlots);
+        let ann = PlanMemoryAnnotations::analyze(&vec_slots, &catalog, &store, true);
+        assert_eq!(
+            ann.node_property_projection(extract_scan(&vec_slots)),
+            Some(&BTreeSet::from(["title".to_string()]))
+        );
+
+        let vec_values = wrap(vector_scan(), GraphGroupKeys::Values);
+        let ann = PlanMemoryAnnotations::analyze(&vec_values, &catalog, &store, true);
+        assert_eq!(
+            ann.node_property_projection(extract_scan(&vec_values)),
+            None
+        );
+
+        // 3. NodeColumnLookupExec under Slots vs Values.
+        let lookup_scan = || PhysicalPlan::NodeColumnLookupExec {
+            column: "doc_id".into(),
+            variable: "n".into(),
+            label: "Doc".into(),
+            property: "id".into(),
+            optional: false,
+            node_visibility_predicate: None,
+            input: Box::new(PhysicalPlan::SeqNodeScan {
+                variable: "seed".into(),
+                label: "Seed".into(),
+            }),
+        };
+        let lookup_slots = wrap(lookup_scan(), GraphGroupKeys::Slots);
+        let ann = PlanMemoryAnnotations::analyze(&lookup_slots, &catalog, &store, true);
+        assert_eq!(
+            ann.node_property_projection(extract_scan(&lookup_slots)),
+            Some(&BTreeSet::from(["id".to_string(), "title".to_string()]))
+        );
+
+        let lookup_values = wrap(lookup_scan(), GraphGroupKeys::Values);
+        let ann = PlanMemoryAnnotations::analyze(&lookup_values, &catalog, &store, true);
+        assert_eq!(
+            ann.node_property_projection(extract_scan(&lookup_values)),
+            None
+        );
+
+        // 4. Inner ProjectExec live_slots keeps grouped variable `n` alive even
+        // when outer only reads `cnt`, and drops dead slot `dead`.
+        let live_slots_plan = PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                expression: ProjectionExpression::Column("cnt".into()),
+                name: "cnt".into(),
+            }],
+            input: Box::new(PhysicalPlan::AggregateExec {
+                group_keys: vec![Projection {
+                    expression: var("n"),
+                    name: "f".into(),
+                }],
+                items: vec![count_star],
+                graph_keys: GraphGroupKeys::Slots,
+                input: Box::new(PhysicalPlan::ProjectExec {
+                    items: vec![Projection {
+                        expression: ProjectionExpression::Literal(Value::Int(1)),
+                        name: "k".into(),
+                    }],
+                    input: Box::new(PhysicalPlan::NodeCartesianProductExec {
+                        left: Box::new(PhysicalPlan::SeqNodeScan {
+                            variable: "n".into(),
+                            label: "Doc".into(),
+                        }),
+                        right: Box::new(PhysicalPlan::SeqNodeScan {
+                            variable: "dead".into(),
+                            label: "Doc".into(),
+                        }),
+                    }),
+                }),
+            }),
+        };
+        let ann = PlanMemoryAnnotations::analyze(&live_slots_plan, &catalog, &store, true);
+        let PhysicalPlan::ProjectExec { input: agg, .. } = &live_slots_plan else {
+            unreachable!()
+        };
+        let PhysicalPlan::AggregateExec {
+            input: inner_proj, ..
+        } = agg.as_ref()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            ann.project_live_slots(inner_proj),
+            Some(&BTreeSet::from(["n".to_string()]))
+        );
+        let PhysicalPlan::ProjectExec { input: cart, .. } = inner_proj.as_ref() else {
+            unreachable!()
+        };
+        let PhysicalPlan::NodeCartesianProductExec { left, right } = cart.as_ref() else {
+            unreachable!()
+        };
+        assert_eq!(ann.node_property_projection(left), Some(&BTreeSet::new()));
+        assert_eq!(ann.node_property_projection(right), Some(&BTreeSet::new()));
+
+        // 5. A root AggregateExec retaining graph slots exports those slots to
+        // the caller and must NOT prune properties on its input scan.
+        for mode in [GraphGroupKeys::Slots, GraphGroupKeys::DistinctSlots] {
+            let root_slots = PhysicalPlan::AggregateExec {
+                group_keys: vec![Projection {
+                    expression: var("n"),
+                    name: "f".into(),
+                }],
+                items: Vec::new(),
+                graph_keys: mode,
+                input: Box::new(PhysicalPlan::SeqNodeScan {
+                    variable: "n".into(),
+                    label: "Doc".into(),
+                }),
+            };
+            let ann = PlanMemoryAnnotations::analyze(&root_slots, &catalog, &store, true);
+            let PhysicalPlan::AggregateExec { input: scan, .. } = &root_slots else {
+                unreachable!()
+            };
+            assert_eq!(
+                ann.node_property_projection(scan),
+                None,
+                "root {mode:?} must not strip properties from exported graph slots"
+            );
+        }
+
+        // 6. Predicate::ExpressionIn with non-map constants and Variable = non-map literal
+        // keep scan projection minimal, while map constants stay whole.
+        let pred_in_non_map = PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                expression: prop("n", "title"),
+                name: "title".into(),
+            }],
+            input: Box::new(PhysicalPlan::FilterExec {
+                predicate: Predicate::And(vec![
+                    Predicate::ExpressionIn {
+                        expression: var("n"),
+                        values: vec![Value::Int(1), Value::Null],
+                    },
+                    Predicate::ExpressionEq {
+                        expression: var("n"),
+                        value: ProjectionExpression::Literal(Value::String("x".into())),
+                    },
+                ]),
+                input: Box::new(PhysicalPlan::SeqNodeScan {
+                    variable: "n".into(),
+                    label: "Doc".into(),
+                }),
+            }),
+        };
+        let ann = PlanMemoryAnnotations::analyze(&pred_in_non_map, &catalog, &store, true);
+        let PhysicalPlan::ProjectExec { input: filter, .. } = &pred_in_non_map else {
+            unreachable!()
+        };
+        let PhysicalPlan::FilterExec { input: scan, .. } = filter.as_ref() else {
+            unreachable!()
+        };
+        assert_eq!(
+            ann.node_property_projection(scan),
+            Some(&BTreeSet::from(["title".to_string()]))
+        );
+
+        let pred_in_map = PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                expression: prop("n", "title"),
+                name: "title".into(),
+            }],
+            input: Box::new(PhysicalPlan::FilterExec {
+                predicate: Predicate::ExpressionIn {
+                    expression: var("n"),
+                    values: vec![Value::Map(BTreeMap::from([("_id".into(), Value::Int(1))]))],
+                },
+                input: Box::new(PhysicalPlan::SeqNodeScan {
+                    variable: "n".into(),
+                    label: "Doc".into(),
+                }),
+            }),
+        };
+        let ann = PlanMemoryAnnotations::analyze(&pred_in_map, &catalog, &store, true);
+        let PhysicalPlan::ProjectExec { input: filter, .. } = &pred_in_map else {
+            unreachable!()
+        };
+        let PhysicalPlan::FilterExec { input: scan, .. } = filter.as_ref() else {
+            unreachable!()
+        };
+        assert_eq!(ann.node_property_projection(scan), None);
+    }
+
+    #[test]
+    fn adjacency_expand_preserves_already_bound_target_and_rel_slots_across_project() {
+        let catalog = Catalog::default();
+        let store = ReadFixture::default();
+        let count_star = Aggregation {
+            function: AggregateFunction::Count,
+            target: AggregateTarget::All,
+            distinct: false,
+            name: "cnt".into(),
+        };
+
+        // 1. Non-optional AdjacencyExpandExec over ProjectExec -> AggregateExec(Slots):
+        // already-bound `b` and `r` must survive inner ProjectExec slot pruning
+        // so `bound_target_id` / `bound_relationship_id` remain enforced, while
+        // `b`'s input scan still drops upstream property `name` (id-only `{}`).
+        let non_optional = PhysicalPlan::ProjectExec {
+            items: vec![
+                Projection {
+                    expression: prop("b", "name"),
+                    name: "bname".into(),
+                },
+                Projection {
+                    expression: ProjectionExpression::Column("c".into()),
+                    name: "c".into(),
+                },
+            ],
+            input: Box::new(PhysicalPlan::AdjacencyExpandExec {
+                source_variable: "a".into(),
+                source_label: String::new(),
+                rel_variable: Some("r".into()),
+                rel_type: "LIKES".into(),
+                rel_properties: BTreeMap::new(),
+                direction: hawdb_core::RelationshipDirection::Outgoing,
+                target_variable: "b".into(),
+                target_label: String::new(),
+                min_hops: 1,
+                max_hops: 1,
+                optional: false,
+                graph_budget: None,
+                input: Box::new(PhysicalPlan::ProjectExec {
+                    items: vec![Projection {
+                        expression: ProjectionExpression::Column("cnt".into()),
+                        name: "c".into(),
+                    }],
+                    input: Box::new(PhysicalPlan::AggregateExec {
+                        group_keys: vec![
+                            Projection {
+                                expression: var("a"),
+                                name: "a".into(),
+                            },
+                            Projection {
+                                expression: var("b"),
+                                name: "b".into(),
+                            },
+                            Projection {
+                                expression: var("r"),
+                                name: "r".into(),
+                            },
+                        ],
+                        items: vec![count_star.clone()],
+                        graph_keys: GraphGroupKeys::Slots,
+                        input: Box::new(PhysicalPlan::NodeCartesianProductExec {
+                            left: Box::new(PhysicalPlan::SeqNodeScan {
+                                variable: "a".into(),
+                                label: "Person".into(),
+                            }),
+                            right: Box::new(PhysicalPlan::SeqNodeScan {
+                                variable: "b".into(),
+                                label: "Person".into(),
+                            }),
+                        }),
+                    }),
+                }),
+            }),
+        };
+        let ann = PlanMemoryAnnotations::analyze(&non_optional, &catalog, &store, true);
+        let PhysicalPlan::ProjectExec { input: expand, .. } = &non_optional else {
+            unreachable!()
+        };
+        let PhysicalPlan::AdjacencyExpandExec {
+            input: inner_proj, ..
+        } = expand.as_ref()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            ann.node_property_projection(expand),
+            Some(&BTreeSet::from(["name".to_string()]))
+        );
+        let live_slots = ann
+            .project_live_slots(inner_proj)
+            .expect("inner ProjectExec should compute live slots");
+        assert!(live_slots.contains("a"), "{live_slots:?}");
+        assert!(live_slots.contains("b"), "{live_slots:?}");
+        assert!(live_slots.contains("r"), "{live_slots:?}");
+        let PhysicalPlan::ProjectExec { input: agg, .. } = inner_proj.as_ref() else {
+            unreachable!()
+        };
+        let PhysicalPlan::AggregateExec { input: cart, .. } = agg.as_ref() else {
+            unreachable!()
+        };
+        let PhysicalPlan::NodeCartesianProductExec { right: b_scan, .. } = cart.as_ref() else {
+            unreachable!()
+        };
+        // Non-optional expand re-reads `b` with `name`, so input scan stays id-only `{}`.
+        assert_eq!(ann.node_property_projection(b_scan), Some(&BTreeSet::new()));
+
+        // 2. Optional AdjacencyExpandExec where already-bound `b` is NOT referenced
+        // above: inner ProjectExec must still keep `b` alive to constrain OPTIONAL MATCH.
+        let optional_unreferenced = PhysicalPlan::ProjectExec {
+            items: vec![
+                Projection {
+                    expression: prop("a", "name"),
+                    name: "aname".into(),
+                },
+                Projection {
+                    expression: prop("r", "weight"),
+                    name: "w".into(),
+                },
+            ],
+            input: Box::new(PhysicalPlan::AdjacencyExpandExec {
+                source_variable: "a".into(),
+                source_label: String::new(),
+                rel_variable: Some("r".into()),
+                rel_type: "LIKES".into(),
+                rel_properties: BTreeMap::new(),
+                direction: hawdb_core::RelationshipDirection::Outgoing,
+                target_variable: "b".into(),
+                target_label: String::new(),
+                min_hops: 1,
+                max_hops: 1,
+                optional: true,
+                graph_budget: None,
+                input: Box::new(PhysicalPlan::ProjectExec {
+                    items: vec![Projection {
+                        expression: ProjectionExpression::Column("cnt".into()),
+                        name: "c".into(),
+                    }],
+                    input: Box::new(PhysicalPlan::AggregateExec {
+                        group_keys: vec![
+                            Projection {
+                                expression: var("a"),
+                                name: "a".into(),
+                            },
+                            Projection {
+                                expression: var("b"),
+                                name: "b".into(),
+                            },
+                        ],
+                        items: vec![count_star],
+                        graph_keys: GraphGroupKeys::Slots,
+                        input: Box::new(PhysicalPlan::NodeCartesianProductExec {
+                            left: Box::new(PhysicalPlan::SeqNodeScan {
+                                variable: "a".into(),
+                                label: "Person".into(),
+                            }),
+                            right: Box::new(PhysicalPlan::SeqNodeScan {
+                                variable: "b".into(),
+                                label: "Person".into(),
+                            }),
+                        }),
+                    }),
+                }),
+            }),
+        };
+        let ann = PlanMemoryAnnotations::analyze(&optional_unreferenced, &catalog, &store, true);
+        let PhysicalPlan::ProjectExec { input: expand, .. } = &optional_unreferenced else {
+            unreachable!()
+        };
+        let PhysicalPlan::AdjacencyExpandExec {
+            input: inner_proj, ..
+        } = expand.as_ref()
+        else {
+            unreachable!()
+        };
+        let live_slots = ann
+            .project_live_slots(inner_proj)
+            .expect("inner ProjectExec should compute live slots");
+        assert!(live_slots.contains("a"), "{live_slots:?}");
+        assert!(live_slots.contains("b"), "{live_slots:?}");
     }
 }

@@ -122,7 +122,10 @@ fn projections(plan: &PhysicalPlan) -> Vec<BTreeMap<String, Vec<String>>> {
             | PhysicalPlan::SortExec { input, .. }
             | PhysicalPlan::TopNExec { input, .. }
             | PhysicalPlan::LimitExec { input, .. }
-            | PhysicalPlan::DistinctExec { input } => Some(input),
+            | PhysicalPlan::DistinctExec { input }
+            | PhysicalPlan::AdjacencyExpandExec { input, .. }
+            | PhysicalPlan::AdjacencyExistsExec { input, .. }
+            | PhysicalPlan::OptionalDegreeExec { input, .. } => Some(input),
             _ => None,
         };
     }
@@ -173,27 +176,40 @@ fn whole_node_uses_read_every_property() {
         vec![expected(&[("a", &["id"]), ("c", &[])])]
     );
 
-    // `b = c` and `b IN [a, c]` compare whole node values.
-    let equal = project(
+    // `b = col` and `b IN col` compare against arbitrary values/maps, so `b`
+    // stays whole while unreferenced variables remain projected.
+    let equal_column = project(
         vec![],
         chain(Some(Predicate::ExpressionEq {
             expression: variable("b"),
-            value: variable("c"),
+            value: ProjectionExpression::Column("other".into()),
         })),
     );
-    assert_eq!(analyzed(equal), vec![expected(&[("a", &["id"])])]);
-    let listed = project(
+    assert_eq!(
+        analyzed(equal_column),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+    let in_column = project(
         vec![ProjectionExpression::Binary {
             left: Box::new(variable("b")),
             op: ScalarBinaryOp::In,
-            right: Box::new(ProjectionExpression::List(vec![
-                variable("a"),
-                variable("c"),
-            ])),
+            right: Box::new(ProjectionExpression::Column("friends".into())),
         }],
         chain(None),
     );
-    assert_eq!(analyzed(listed), vec![BTreeMap::new()]);
+    assert_eq!(
+        analyzed(in_column),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+    // Returning `[a, c]` as a list value materializes every listed node.
+    let returned_list = project(
+        vec![ProjectionExpression::List(vec![
+            variable("a"),
+            variable("c"),
+        ])],
+        chain(None),
+    );
+    assert_eq!(analyzed(returned_list), vec![expected(&[("b", &[])])]);
 
     // A column of the same name may carry the whole node.
     let column = project(
@@ -926,5 +942,534 @@ fn shortest_path_projection_mode_narrows_to_length_and_node_properties() {
     assert_eq!(
         mode_for(ProjectionExpression::Column("p".into())),
         ShortestPathProjectionMode::Full
+    );
+}
+
+#[test]
+fn identity_only_comparisons_and_null_checks_project_empty_property_sets() {
+    let all_id_only = vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])];
+
+    // `b = c` and `b <> c` in predicates and scalar projections.
+    let pred_eq = project(
+        vec![],
+        chain(Some(Predicate::ExpressionEq {
+            expression: variable("b"),
+            value: variable("c"),
+        })),
+    );
+    assert_eq!(analyzed(pred_eq), all_id_only);
+
+    let pred_neq = project(
+        vec![],
+        chain(Some(Predicate::ExpressionNotEq {
+            expression: variable("b"),
+            value: variable("c"),
+        })),
+    );
+    assert_eq!(analyzed(pred_neq), all_id_only);
+
+    let scalar_eq = project(
+        vec![ProjectionExpression::Binary {
+            left: Box::new(variable("b")),
+            op: ScalarBinaryOp::Eq,
+            right: Box::new(variable("c")),
+        }],
+        chain(None),
+    );
+    assert_eq!(analyzed(scalar_eq), all_id_only);
+
+    // `b IN [a, c]` and `b IN [a, NULL, c]` in predicates and scalar projections.
+    let in_list = project(
+        vec![ProjectionExpression::Binary {
+            left: Box::new(variable("b")),
+            op: ScalarBinaryOp::In,
+            right: Box::new(ProjectionExpression::List(vec![
+                variable("a"),
+                ProjectionExpression::Literal(Value::Null),
+                variable("c"),
+            ])),
+        }],
+        chain(None),
+    );
+    assert_eq!(analyzed(in_list), all_id_only);
+
+    // `b IN [a, map_col]` keeps `b` and `a` conservative (whole).
+    let mixed_in_list = project(
+        vec![ProjectionExpression::Binary {
+            left: Box::new(variable("b")),
+            op: ScalarBinaryOp::In,
+            right: Box::new(ProjectionExpression::List(vec![
+                variable("a"),
+                ProjectionExpression::Column("other".into()),
+            ])),
+        }],
+        chain(None),
+    );
+    assert_eq!(analyzed(mixed_in_list), vec![expected(&[("c", &[])])]);
+
+    // `b IS NULL`, `b = NULL`, `b IN NULL`, `b IN []`, `b IN [1]` -> id-only.
+    let is_null = project(
+        vec![ProjectionExpression::IsNull {
+            expression: Box::new(variable("b")),
+            negated: false,
+        }],
+        chain(None),
+    );
+    assert_eq!(analyzed(is_null), all_id_only);
+
+    let in_non_map_literal = project(
+        vec![ProjectionExpression::Binary {
+            left: Box::new(variable("b")),
+            op: ScalarBinaryOp::In,
+            right: Box::new(ProjectionExpression::Literal(Value::List(vec![
+                Value::Int(1),
+                Value::Null,
+            ]))),
+        }],
+        chain(None),
+    );
+    assert_eq!(analyzed(in_non_map_literal), all_id_only);
+
+    // `Predicate::ExpressionIn` with constant non-map lists (`[]`, `[null]`, `[1]`)
+    // also keeps `b` id-only, while a list containing a `Value::Map` stays whole.
+    for values in [
+        Vec::new(),
+        vec![Value::Null],
+        vec![Value::Int(1), Value::String("x".into())],
+    ] {
+        let pred_in = project(
+            vec![],
+            chain(Some(Predicate::ExpressionIn {
+                expression: variable("b"),
+                values,
+            })),
+        );
+        assert_eq!(analyzed(pred_in), all_id_only);
+    }
+    let pred_in_map = project(
+        vec![],
+        chain(Some(Predicate::ExpressionIn {
+            expression: variable("b"),
+            values: vec![Value::Map(BTreeMap::from([("_id".into(), Value::Int(1))]))],
+        })),
+    );
+    assert_eq!(
+        analyzed(pred_in_map),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+
+    // `b = 1` / `b <> 'x'` (non-map literals) stay id-only; `b = {_id: 1}` stays whole.
+    let pred_eq_scalar = project(
+        vec![],
+        chain(Some(Predicate::ExpressionEq {
+            expression: variable("b"),
+            value: ProjectionExpression::Literal(Value::Int(1)),
+        })),
+    );
+    assert_eq!(analyzed(pred_eq_scalar), all_id_only);
+    let pred_eq_map = project(
+        vec![],
+        chain(Some(Predicate::ExpressionEq {
+            expression: variable("b"),
+            value: ProjectionExpression::Literal(Value::Map(BTreeMap::from([(
+                "_id".into(),
+                Value::Int(1),
+            )]))),
+        })),
+    );
+    assert_eq!(
+        analyzed(pred_eq_map),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+
+    let in_map_literal = project(
+        vec![ProjectionExpression::Binary {
+            left: Box::new(variable("b")),
+            op: ScalarBinaryOp::In,
+            right: Box::new(ProjectionExpression::Literal(Value::List(vec![
+                Value::Map(BTreeMap::from([("_id".into(), Value::Int(1))])),
+            ]))),
+        }],
+        chain(None),
+    );
+    assert_eq!(
+        analyzed(in_map_literal),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+
+    // Simple CASE comparing bound entities only needs identity on operand & keys.
+    let simple_case = project(
+        vec![ProjectionExpression::Case {
+            operand: Some(Box::new(variable("b"))),
+            branches: vec![
+                (variable("a"), ProjectionExpression::Literal(Value::Int(1))),
+                (
+                    ProjectionExpression::Literal(Value::Null),
+                    ProjectionExpression::Literal(Value::Int(2)),
+                ),
+            ],
+            otherwise: Some(Box::new(property("c", "age"))),
+        }],
+        chain(None),
+    );
+    assert_eq!(
+        analyzed(simple_case),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &["age"])])]
+    );
+
+    // Relationship identity comparisons also keep `r` id-only.
+    let rel_eq = project(
+        vec![],
+        chain(Some(Predicate::ExpressionEq {
+            expression: variable("r"),
+            value: variable("r"),
+        })),
+    );
+    assert_eq!(relationship_projection(rel_eq), expected(&[("r", &[])]));
+
+    let rel_in = project(
+        vec![ProjectionExpression::Binary {
+            left: Box::new(variable("r")),
+            op: ScalarBinaryOp::In,
+            right: Box::new(ProjectionExpression::List(vec![
+                variable("r"),
+                ProjectionExpression::Literal(Value::Null),
+            ])),
+        }],
+        chain(None),
+    );
+    assert_eq!(relationship_projection(rel_in), expected(&[("r", &[])]));
+}
+
+#[test]
+fn slotted_aggregate_group_keys_propagate_alias_demand_while_values_mode_stays_whole() {
+    use hawdb_plan_cypher::GraphGroupKeys;
+
+    let count_star = Aggregation {
+        function: AggregateFunction::Count,
+        target: AggregateTarget::All,
+        distinct: false,
+        name: "cnt".into(),
+    };
+
+    // `WITH b AS f, count(*) AS cnt RETURN f.name, cnt` with Slots:
+    // `b` needs only `name` (forwarded through alias `f`).
+    let aliased_slots = project(
+        vec![
+            property("f", "name"),
+            ProjectionExpression::Column("cnt".into()),
+        ],
+        PhysicalPlan::AggregateExec {
+            group_keys: vec![Projection {
+                expression: variable("b"),
+                name: "f".into(),
+            }],
+            items: vec![count_star.clone()],
+            graph_keys: GraphGroupKeys::Slots,
+            input: Box::new(chain(None)),
+        },
+    );
+    assert_eq!(
+        analyzed(aliased_slots),
+        vec![expected(&[("a", &["id"]), ("b", &["name"]), ("c", &[])])]
+    );
+
+    // `WITH DISTINCT b AS f, c AS g RETURN f.name`: `c` is grouped by identity
+    // only and never read above, so `c` gets `{}`.
+    let distinct_slots = project(
+        vec![property("f", "name")],
+        PhysicalPlan::AggregateExec {
+            group_keys: vec![
+                Projection {
+                    expression: variable("b"),
+                    name: "f".into(),
+                },
+                Projection {
+                    expression: variable("c"),
+                    name: "g".into(),
+                },
+            ],
+            items: Vec::new(),
+            graph_keys: GraphGroupKeys::DistinctSlots,
+            input: Box::new(chain(None)),
+        },
+    );
+    assert_eq!(
+        analyzed(distinct_slots),
+        vec![expected(&[("a", &["id"]), ("b", &["name"]), ("c", &[])])]
+    );
+
+    // Whole downstream use (`RETURN f`) propagates `Need::Whole` back to `b`.
+    let aliased_whole = project(
+        vec![variable("f")],
+        PhysicalPlan::AggregateExec {
+            group_keys: vec![Projection {
+                expression: variable("b"),
+                name: "f".into(),
+            }],
+            items: Vec::new(),
+            graph_keys: GraphGroupKeys::DistinctSlots,
+            input: Box::new(chain(None)),
+        },
+    );
+    assert_eq!(
+        analyzed(aliased_whole),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+
+    // Values mode (`GraphGroupKeys::Values`) materializes the entity map in the
+    // aggregate output, so `b` must remain unprojected (whole).
+    let values_mode = project(
+        vec![ProjectionExpression::ColumnProperty {
+            column: "f".into(),
+            property: "name".into(),
+        }],
+        PhysicalPlan::AggregateExec {
+            group_keys: vec![Projection {
+                expression: variable("b"),
+                name: "f".into(),
+            }],
+            items: vec![count_star.clone()],
+            graph_keys: GraphGroupKeys::Values,
+            input: Box::new(chain(None)),
+        },
+    );
+    assert_eq!(
+        analyzed(values_mode),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+
+    // Swapping aliases `WITH DISTINCT b AS c, c AS b RETURN b.age, c.name`
+    // forwards each alias's demand to its own source variable without mixing.
+    let swapped = project(
+        vec![property("b", "age"), property("c", "name")],
+        PhysicalPlan::AggregateExec {
+            group_keys: vec![
+                Projection {
+                    expression: variable("b"),
+                    name: "c".into(),
+                },
+                Projection {
+                    expression: variable("c"),
+                    name: "b".into(),
+                },
+            ],
+            items: Vec::new(),
+            graph_keys: GraphGroupKeys::DistinctSlots,
+            input: Box::new(chain(None)),
+        },
+    );
+    assert_eq!(
+        analyzed(swapped),
+        vec![expected(&[
+            ("a", &["id"]),
+            ("b", &["name"]),
+            ("c", &["age"]),
+        ])]
+    );
+
+    // Shadowing an input variable name with an aggregate output column
+    // (`WITH b AS f, count(*) AS b RETURN f.name, b`) must not force `b` whole.
+    let shadowed = project(
+        vec![
+            property("f", "name"),
+            ProjectionExpression::Column("b".into()),
+        ],
+        PhysicalPlan::AggregateExec {
+            group_keys: vec![Projection {
+                expression: variable("b"),
+                name: "f".into(),
+            }],
+            items: vec![Aggregation {
+                function: AggregateFunction::Count,
+                target: AggregateTarget::All,
+                distinct: false,
+                name: "b".into(),
+            }],
+            graph_keys: GraphGroupKeys::Slots,
+            input: Box::new(chain(None)),
+        },
+    );
+    assert_eq!(
+        analyzed(shadowed),
+        vec![expected(&[("a", &["id"]), ("b", &["name"]), ("c", &[])])]
+    );
+
+    // Relationship group key alias in Slots mode vs Values mode.
+    let rel_slots = project(
+        vec![property("rel", "since")],
+        PhysicalPlan::AggregateExec {
+            group_keys: vec![Projection {
+                expression: variable("r"),
+                name: "rel".into(),
+            }],
+            items: vec![count_star.clone()],
+            graph_keys: GraphGroupKeys::Slots,
+            input: Box::new(chain(None)),
+        },
+    );
+    assert_eq!(
+        relationship_projection(rel_slots),
+        expected(&[("r", &["since"])])
+    );
+
+    let rel_values = project(
+        vec![ProjectionExpression::ColumnProperty {
+            column: "rel".into(),
+            property: "since".into(),
+        }],
+        PhysicalPlan::AggregateExec {
+            group_keys: vec![Projection {
+                expression: variable("r"),
+                name: "rel".into(),
+            }],
+            items: vec![count_star.clone()],
+            graph_keys: GraphGroupKeys::Values,
+            input: Box::new(chain(None)),
+        },
+    );
+    assert_eq!(relationship_projection(rel_values), BTreeMap::new());
+
+    // Duplicate group-key aliases (`WITH b AS f, b AS g, count(*) AS cnt`)
+    // merge downstream property demand from both aliases onto `b`.
+    let dup_aliases = project(
+        vec![
+            property("f", "name"),
+            property("g", "age"),
+            ProjectionExpression::Column("cnt".into()),
+        ],
+        PhysicalPlan::AggregateExec {
+            group_keys: vec![
+                Projection {
+                    expression: variable("b"),
+                    name: "f".into(),
+                },
+                Projection {
+                    expression: variable("b"),
+                    name: "g".into(),
+                },
+            ],
+            items: vec![count_star.clone()],
+            graph_keys: GraphGroupKeys::Slots,
+            input: Box::new(chain(None)),
+        },
+    );
+    assert_eq!(
+        analyzed(dup_aliases),
+        vec![expected(&[
+            ("a", &["id"]),
+            ("b", &["age", "name"]),
+            ("c", &[]),
+        ])]
+    );
+
+    // A root AggregateExec that retains graph slots exports those slots to the
+    // caller, so `returns_values` must decline pruning and leave records whole.
+    for mode in [GraphGroupKeys::Slots, GraphGroupKeys::DistinctSlots] {
+        let root_slots = PhysicalPlan::AggregateExec {
+            group_keys: vec![Projection {
+                expression: variable("b"),
+                name: "f".into(),
+            }],
+            items: if mode == GraphGroupKeys::Slots {
+                vec![count_star.clone()]
+            } else {
+                Vec::new()
+            },
+            graph_keys: mode,
+            input: Box::new(chain(None)),
+        };
+        assert_eq!(analyzed(root_slots), vec![BTreeMap::new()]);
+    }
+
+    // `AdjacencyExpandExec` above a slotted `AggregateExec -> GraphMatchExec`
+    // propagates demand down through both the expansion and the alias:
+    // - non-optional expand binds fresh target `x`, keeping `b` to `{"id"}` and `c` to `{}`.
+    // - optional expand over an already-bound target `q` keeps `q`'s property demand on `c`.
+    let chained_expand = project(
+        vec![property("p", "id"), property("x", "id")],
+        PhysicalPlan::FilterExec {
+            predicate: Predicate::ExpressionEq {
+                expression: ProjectionExpression::Binary {
+                    left: Box::new(variable("x")),
+                    op: ScalarBinaryOp::In,
+                    right: Box::new(ProjectionExpression::List(vec![
+                        variable("p"),
+                        variable("q"),
+                    ])),
+                },
+                value: ProjectionExpression::Literal(Value::Bool(true)),
+            },
+            input: Box::new(PhysicalPlan::AdjacencyExpandExec {
+                source_variable: "p".into(),
+                source_label: String::new(),
+                rel_variable: None,
+                rel_type: "R".into(),
+                rel_properties: BTreeMap::new(),
+                direction: RelationshipDirection::Outgoing,
+                target_variable: "x".into(),
+                target_label: String::new(),
+                min_hops: 1,
+                max_hops: 1,
+                optional: false,
+                graph_budget: None,
+                input: Box::new(PhysicalPlan::AggregateExec {
+                    group_keys: vec![
+                        Projection {
+                            expression: variable("b"),
+                            name: "p".into(),
+                        },
+                        Projection {
+                            expression: variable("c"),
+                            name: "q".into(),
+                        },
+                    ],
+                    items: vec![count_star.clone()],
+                    graph_keys: GraphGroupKeys::Slots,
+                    input: Box::new(chain(None)),
+                }),
+            }),
+        },
+    );
+    assert_eq!(
+        analyzed(chained_expand),
+        vec![expected(&[("a", &["id"]), ("b", &["id"]), ("c", &[])])]
+    );
+
+    let optional_bound_target = project(
+        vec![property("q", "name")],
+        PhysicalPlan::AdjacencyExpandExec {
+            source_variable: "p".into(),
+            source_label: String::new(),
+            rel_variable: None,
+            rel_type: "R".into(),
+            rel_properties: BTreeMap::new(),
+            direction: RelationshipDirection::Outgoing,
+            target_variable: "q".into(),
+            target_label: String::new(),
+            min_hops: 1,
+            max_hops: 1,
+            optional: true,
+            graph_budget: None,
+            input: Box::new(PhysicalPlan::AggregateExec {
+                group_keys: vec![
+                    Projection {
+                        expression: variable("b"),
+                        name: "p".into(),
+                    },
+                    Projection {
+                        expression: variable("c"),
+                        name: "q".into(),
+                    },
+                ],
+                items: vec![count_star],
+                graph_keys: GraphGroupKeys::Slots,
+                input: Box::new(chain(None)),
+            }),
+        },
+    );
+    assert_eq!(
+        analyzed(optional_bound_target),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &["name"])])]
     );
 }

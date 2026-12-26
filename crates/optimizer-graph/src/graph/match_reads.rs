@@ -26,12 +26,17 @@
 //! values are read in full.
 //!
 //! The analysis is conservative:
-//! - A variable used as a whole value (`RETURN n`, `collect(n)`, `n = m`,
-//!   `n IN list`, `WITH n`, a path) or through a column of the same name is
-//!   read in full.
+//! - A variable used as a whole value (`RETURN n`, `collect(n)`, `n IN col`,
+//!   `WITH n` without slot grouping, a path) or through a column of the same
+//!   name is read in full.
+//! - Identity-only uses (`n = m`, `n <> m`, `n IN [a, b]`, `n IS NULL`,
+//!   simple `CASE n WHEN a`, and slot-preserving `AggregateExec` group keys
+//!   whose downstream demand is forwarded back through any alias) keep only
+//!   their required properties (or `{}` when only identity is read).
 //! - The walk descends only through operators whose expressions it knows
 //!   (projection, aggregation, filter, sort, limit, distinct, `UNWIND` of a
-//!   row expression and `GraphMatchExec`) from a root that returns values.
+//!   row expression, `GraphMatchExec`, and single-input adjacency traversal
+//!   operators) from a root that returns values.
 //!   Any other operator keeps its whole subtree, and every `GraphMatchExec`
 //!   in it, unchanged.
 //!
@@ -42,9 +47,10 @@
 //! - The properties a program's own pattern and predicate test are always
 //!   included, so every occurrence of a variable sees the same record.
 
+use hawdb_core::Value;
 use hawdb_plan_cypher::{
     AggregateFunction, AggregateTarget, GraphEntityKind, GraphMatchNode, GraphMatchProgram,
-    GraphMatchStep, PathFunction, PhysicalPlan, Predicate, ProjectionExpression,
+    GraphMatchStep, PathFunction, PhysicalPlan, Predicate, ProjectionExpression, ScalarBinaryOp,
     ShortestPathProjectionMode, SortItem, SortKey,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,6 +155,21 @@ impl Demand {
         }
     }
 
+    fn propagate_need(&mut self, variable: &str, need: Option<&Need>) {
+        match need {
+            None => self.identity(variable),
+            Some(Need::Properties(properties)) => {
+                self.identity(variable);
+                for property in properties {
+                    self.property(variable, property);
+                }
+            }
+            Some(Need::Whole | Need::PathLengthOnly | Need::PathNodeProperties(_)) => {
+                self.whole(variable);
+            }
+        }
+    }
+
     fn projection(&self, variable: &str) -> Option<BTreeSet<String>> {
         match self.0.get(variable) {
             None => Some(BTreeSet::new()),
@@ -189,7 +210,8 @@ pub(super) fn project_graph_match_reads(
 /// its graph bindings never leave the plan.
 fn returns_values(plan: &PhysicalPlan) -> bool {
     match plan {
-        PhysicalPlan::ProjectExec { .. } | PhysicalPlan::AggregateExec { .. } => true,
+        PhysicalPlan::ProjectExec { .. } => true,
+        PhysicalPlan::AggregateExec { graph_keys, .. } => !graph_keys.retains_slots(),
         PhysicalPlan::LimitExec { input, .. }
         | PhysicalPlan::DistinctExec { input }
         | PhysicalPlan::SortExec { input, .. }
@@ -238,20 +260,30 @@ fn project(
             graph_keys,
             input,
         } => {
-            // A graph key leaves as the record it grouped by, so demand from
-            // above on that name reaches the same variable's reads; a whole
-            // variable key reads every property anyway.
+            // `AggregateExec` builds a fresh output row from `group_keys` and
+            // `items`. When `graph_keys.retains_slots()`, a variable group key
+            // groups by entity identity and carries its shared record out under
+            // `key.name`, so downstream demand on `key.name` propagates back to
+            // the source variable. Otherwise the key materializes as a full map.
+            let mut input_demand = Demand::default();
             for key in &group_keys {
-                expression(&key.expression, &mut demand);
+                if graph_keys.retains_slots()
+                    && !compared
+                    && let ProjectionExpression::Variable { variable } = &key.expression
+                {
+                    input_demand.propagate_need(variable, demand.0.get(&key.name));
+                } else {
+                    expression(&key.expression, &mut input_demand);
+                }
             }
             for item in &items {
-                aggregate(item.function, &item.target, &mut demand);
+                aggregate(item.function, &item.target, &mut input_demand);
             }
             PhysicalPlan::AggregateExec {
                 group_keys,
                 items,
                 graph_keys,
-                input: Box::new(project(*input, demand, false, walk)),
+                input: Box::new(project(*input, input_demand, false, walk)),
             }
         }
         PhysicalPlan::FilterExec { predicate, input } => {
@@ -332,6 +364,91 @@ fn project(
                 expression,
                 variable,
                 consumes_source,
+                input: Box::new(project(*input, demand, compared, walk)),
+            }
+        }
+        PhysicalPlan::AdjacencyExpandExec {
+            source_variable,
+            source_label,
+            rel_variable,
+            rel_type,
+            rel_properties,
+            direction,
+            target_variable,
+            target_label,
+            min_hops,
+            max_hops,
+            optional,
+            graph_budget,
+            input,
+        } => {
+            // When `optional` is true, an unmatched row keeps any already-bound
+            // `target_variable` / `rel_variable` from the input row intact, so
+            // only drop newly-bound demand on non-optional expansions.
+            if !optional {
+                if let Some(rel_var) = rel_variable.as_deref()
+                    && rel_var != source_variable
+                {
+                    demand.0.remove(rel_var);
+                }
+                if target_variable != source_variable {
+                    demand.0.remove(&target_variable);
+                }
+            }
+            demand.identity(&source_variable);
+            PhysicalPlan::AdjacencyExpandExec {
+                source_variable,
+                source_label,
+                rel_variable,
+                rel_type,
+                rel_properties,
+                direction,
+                target_variable,
+                target_label,
+                min_hops,
+                max_hops,
+                optional,
+                graph_budget,
+                input: Box::new(project(*input, demand, compared, walk)),
+            }
+        }
+        PhysicalPlan::AdjacencyExistsExec {
+            source_variable,
+            rel_type,
+            direction,
+            target_variable,
+            input,
+        } => {
+            demand.identity(&source_variable);
+            demand.identity(&target_variable);
+            PhysicalPlan::AdjacencyExistsExec {
+                source_variable,
+                rel_type,
+                direction,
+                target_variable,
+                input: Box::new(project(*input, demand, compared, walk)),
+            }
+        }
+        PhysicalPlan::OptionalDegreeExec {
+            source_variable,
+            rel_type,
+            rel_properties,
+            direction,
+            target_label,
+            target_properties,
+            alias,
+            input,
+        } => {
+            demand.0.remove(&alias);
+            demand.identity(&source_variable);
+            PhysicalPlan::OptionalDegreeExec {
+                source_variable,
+                rel_type,
+                rel_properties,
+                direction,
+                target_label,
+                target_properties,
+                alias,
                 input: Box::new(project(*input, demand, compared, walk)),
             }
         }
@@ -660,8 +777,10 @@ fn predicate(predicate: &Predicate, demand: &mut Demand) {
             variable, property, ..
         } => demand.property(variable, property),
         Predicate::ExpressionEq { expression, value }
-        | Predicate::ExpressionNotEq { expression, value }
-        | Predicate::ExpressionCompare {
+        | Predicate::ExpressionNotEq { expression, value } => {
+            identity_equality_demand(expression, value, demand);
+        }
+        Predicate::ExpressionCompare {
             expression, value, ..
         }
         | Predicate::ExpressionContains { expression, value } => {
@@ -671,7 +790,15 @@ fn predicate(predicate: &Predicate, demand: &mut Demand) {
         Predicate::ExpressionRegexMatch { expression, .. } => {
             self::expression(expression, demand);
         }
-        Predicate::ExpressionIn { expression, .. } => self::expression(expression, demand),
+        Predicate::ExpressionIn { expression, values } => {
+            if let ProjectionExpression::Variable { variable } = expression
+                && !values.iter().any(|value| matches!(value, Value::Map(_)))
+            {
+                demand.identity(variable);
+            } else {
+                self::expression(expression, demand);
+            }
+        }
     }
 }
 
@@ -696,13 +823,11 @@ fn expression(expression: &ProjectionExpression, demand: &mut Demand) {
         },
         ProjectionExpression::IsNull {
             expression: inner, ..
-        } => {
-            if let ProjectionExpression::Column(column) = inner.as_ref() {
-                demand.path_length(column);
-            } else {
-                self::expression(inner, demand);
-            }
-        }
+        } => match inner.as_ref() {
+            ProjectionExpression::Column(column) => demand.path_length(column),
+            ProjectionExpression::Variable { variable } => demand.identity(variable),
+            other => self::expression(other, demand),
+        },
         ProjectionExpression::CaseColumnSearchRank(rank) => demand.whole(&rank.column),
         // Projected records keep their labels and relationship type.
         ProjectionExpression::Id { variable } | ProjectionExpression::Label { variable, .. } => {
@@ -766,6 +891,40 @@ fn expression(expression: &ProjectionExpression, demand: &mut Demand) {
                 self::expression(argument, demand);
             }
         }
+        ProjectionExpression::Binary { left, op, right } => match op {
+            ScalarBinaryOp::Eq | ScalarBinaryOp::NotEq => {
+                identity_equality_demand(left, right, demand);
+            }
+            ScalarBinaryOp::In => {
+                identity_in_demand(left, right, demand);
+            }
+            _ => {
+                self::expression(left, demand);
+                self::expression(right, demand);
+            }
+        },
+        ProjectionExpression::Case {
+            operand: Some(operand),
+            branches,
+            otherwise,
+        } if matches!(operand.as_ref(), ProjectionExpression::Variable { .. })
+            && branches
+                .iter()
+                .all(|(condition, _)| is_identity_or_non_map_literal(condition)) =>
+        {
+            if let ProjectionExpression::Variable { variable } = operand.as_ref() {
+                demand.identity(variable);
+            }
+            for (condition, result) in branches {
+                if let ProjectionExpression::Variable { variable } = condition {
+                    demand.identity(variable);
+                }
+                self::expression(result, demand);
+            }
+            if let Some(otherwise) = otherwise {
+                self::expression(otherwise, demand);
+            }
+        }
         ProjectionExpression::Coalesce(_)
         | ProjectionExpression::VectorDistance { .. }
         | ProjectionExpression::JsonValue { .. }
@@ -773,7 +932,6 @@ fn expression(expression: &ProjectionExpression, demand: &mut Demand) {
         | ProjectionExpression::Left { .. }
         | ProjectionExpression::Lower(_)
         | ProjectionExpression::Case { .. }
-        | ProjectionExpression::Binary { .. }
         | ProjectionExpression::Not(_)
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListFunction { .. }
@@ -793,6 +951,84 @@ fn expression(expression: &ProjectionExpression, demand: &mut Demand) {
                 self::expression(child, demand);
                 true
             });
+        }
+    }
+}
+
+fn is_identity_or_null(expression: &ProjectionExpression) -> bool {
+    matches!(
+        expression,
+        ProjectionExpression::Variable { .. } | ProjectionExpression::Literal(Value::Null)
+    )
+}
+
+fn is_identity_or_non_map_literal(expression: &ProjectionExpression) -> bool {
+    match expression {
+        ProjectionExpression::Variable { .. } => true,
+        ProjectionExpression::Literal(value) => !matches!(value, Value::Map(_)),
+        _ => false,
+    }
+}
+
+fn identity_equality_demand(
+    left: &ProjectionExpression,
+    right: &ProjectionExpression,
+    demand: &mut Demand,
+) {
+    match (left, right) {
+        (
+            ProjectionExpression::Variable { variable: left },
+            ProjectionExpression::Variable { variable: right },
+        ) => {
+            demand.identity(left);
+            demand.identity(right);
+        }
+        (ProjectionExpression::Variable { variable }, ProjectionExpression::Literal(value))
+        | (ProjectionExpression::Literal(value), ProjectionExpression::Variable { variable })
+            if !matches!(value, Value::Map(_)) =>
+        {
+            demand.identity(variable);
+        }
+        _ => {
+            self::expression(left, demand);
+            self::expression(right, demand);
+        }
+    }
+}
+
+fn identity_in_demand(
+    left: &ProjectionExpression,
+    right: &ProjectionExpression,
+    demand: &mut Demand,
+) {
+    match (left, right) {
+        (left, ProjectionExpression::List(elements))
+            if is_identity_or_null(left) && elements.iter().all(is_identity_or_non_map_literal) =>
+        {
+            if let ProjectionExpression::Variable { variable } = left {
+                demand.identity(variable);
+            }
+            for element in elements {
+                if let ProjectionExpression::Variable { variable } = element {
+                    demand.identity(variable);
+                }
+            }
+        }
+        (
+            ProjectionExpression::Variable { variable },
+            ProjectionExpression::Literal(Value::Null),
+        ) => {
+            demand.identity(variable);
+        }
+        (
+            ProjectionExpression::Variable { variable },
+            ProjectionExpression::Literal(Value::List(values)),
+        ) if !values.iter().any(|value| matches!(value, Value::Map(_))) => {
+            demand.identity(variable);
+        }
+        _ => {
+            self::expression(left, demand);
+            self::expression(right, demand);
         }
     }
 }
