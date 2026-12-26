@@ -142,7 +142,7 @@ fn lowered<'a>(value: &str, account: Option<&QueryMemoryAccount>) -> Result<Proj
     allocated(bytes, account, || Value::String(value.to_lowercase()))
 }
 
-struct ValueDescription<'a> {
+pub(super) struct ValueDescription<'a> {
     value: &'a Value,
     bounded: bool,
 }
@@ -163,7 +163,10 @@ impl std::fmt::Debug for ValueDescription<'_> {
     }
 }
 
-fn description<'a>(value: &'a Value, account: Option<&QueryMemoryAccount>) -> ValueDescription<'a> {
+pub(super) fn description<'a>(
+    value: &'a Value,
+    account: Option<&QueryMemoryAccount>,
+) -> ValueDescription<'a> {
     ValueDescription {
         value,
         bounded: account.is_some(),
@@ -307,6 +310,32 @@ fn evaluate_scoped<'a>(
             branches,
             otherwise,
         } => {
+            if let Some(ProjectionExpression::Variable { variable }) = operand.as_deref() {
+                let operand_entity = EntityRef::resolve(binding, variable)?;
+                for (condition, result) in branches {
+                    let matches = match condition {
+                        ProjectionExpression::Variable { variable: cond_var } => {
+                            let cond_entity = EntityRef::resolve(binding, cond_var)?;
+                            operand_entity.eq_identity(cond_entity).is_true()
+                        }
+                        ProjectionExpression::Literal(Value::Null) => false,
+                        other => {
+                            let condition = evaluate(other)?;
+                            operand_entity
+                                .eq_value(condition.as_ref(), catalog)
+                                .is_true()
+                        }
+                    };
+                    if matches {
+                        return evaluate(result);
+                    }
+                }
+                return otherwise
+                    .as_deref()
+                    .map(evaluate)
+                    .transpose()
+                    .map(|value| value.unwrap_or_else(|| ProjectedValue::scalar(Value::Null)));
+            }
             let operand = operand.as_deref().map(evaluate).transpose()?;
             for (condition, result) in branches {
                 let condition = evaluate(condition)?;
@@ -330,9 +359,18 @@ fn evaluate_scoped<'a>(
                 .transpose()
                 .map(|value| value.unwrap_or_else(|| ProjectedValue::scalar(Value::Null)))
         }
-        ProjectionExpression::Binary { left, op, right } => {
-            binary(left, *op, right, evaluate, account, work)
-        }
+        ProjectionExpression::Binary { left, op, right } => binary(
+            left,
+            *op,
+            right,
+            BinaryContext {
+                binding,
+                catalog,
+                account,
+                work,
+            },
+            evaluate,
+        ),
         ProjectionExpression::List(elements) => {
             let mut output = list::ListBuilder::new(account, work, elements.len())?;
             for element in elements {
@@ -605,9 +643,15 @@ fn evaluate_scoped<'a>(
         ProjectionExpression::IsNull {
             expression,
             negated,
-        } => Ok(ProjectedValue::scalar(Value::Bool(
-            (evaluate(expression)?.as_ref() == &Value::Null) != *negated,
-        ))),
+        } => {
+            if let ProjectionExpression::Variable { variable } = expression.as_ref() {
+                let is_null = EntityRef::resolve(binding, variable)?.is_null();
+                return Ok(ProjectedValue::scalar(Value::Bool(is_null != *negated)));
+            }
+            Ok(ProjectedValue::scalar(Value::Bool(
+                (evaluate(expression)?.as_ref() == &Value::Null) != *negated,
+            )))
+        }
         ProjectionExpression::Variable { variable } => {
             let entry_bytes = std::mem::size_of::<(String, Value)>() * 3;
             if let Some(node) = binding.nodes.get(variable) {
@@ -1743,14 +1787,43 @@ fn conversion<'a>(
     })
 }
 
+struct BinaryContext<'a, 'b> {
+    binding: &'a Binding,
+    catalog: &'a Catalog,
+    account: Option<&'b QueryMemoryAccount>,
+    work: &'b ListWork,
+}
+
 fn binary<'a>(
     left: &'a ProjectionExpression,
     op: ScalarBinaryOp,
     right: &'a ProjectionExpression,
+    context: BinaryContext<'a, '_>,
     evaluate: impl Fn(&'a ProjectionExpression) -> Result<ProjectedValue<'a>>,
-    account: Option<&QueryMemoryAccount>,
-    work: &ListWork,
 ) -> Result<ProjectedValue<'a>> {
+    let BinaryContext {
+        binding,
+        catalog,
+        account,
+        work,
+    } = context;
+    if matches!(op, ScalarBinaryOp::Eq | ScalarBinaryOp::NotEq)
+        && let Some(truth) =
+            evaluate_entity_equality_truth(left, right, binding, catalog, &evaluate)?
+    {
+        let truth = if op == ScalarBinaryOp::NotEq {
+            truth.not()
+        } else {
+            truth
+        };
+        return Ok(ProjectedValue::scalar(truth_value(truth)));
+    }
+    if op == ScalarBinaryOp::In
+        && let Some(result) =
+            evaluate_entity_in(left, right, binding, catalog, &evaluate, account, work)?
+    {
+        return Ok(ProjectedValue::scalar(result));
+    }
     let left = evaluate(left)?;
     if matches!(op, ScalarBinaryOp::And | ScalarBinaryOp::Or) {
         let left = scoped_truth(left.as_ref(), account)?;

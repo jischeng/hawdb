@@ -23,6 +23,7 @@ const PREPARED_IN_SET_THRESHOLD: usize = 8;
 struct PreparedInSet<'a> {
     values: HashSet<&'a Value>,
     has_null: bool,
+    has_map: bool,
     _memory: QueryMemoryLease,
 }
 
@@ -151,11 +152,15 @@ impl<'a> PreparedPredicate<'a> {
                     && let Some(account) = in_set_account
                 {
                     let mut has_null = false;
+                    let mut has_map = false;
                     let mut non_null_count = 0usize;
                     for value in values {
                         if value == &Value::Null {
                             has_null = true;
                         } else {
+                            if matches!(value, Value::Map(_)) {
+                                has_map = true;
+                            }
                             non_null_count = non_null_count.saturating_add(1);
                         }
                     }
@@ -180,6 +185,7 @@ impl<'a> PreparedPredicate<'a> {
                         PreparedInSet {
                             values: set,
                             has_null,
+                            has_map,
                             _memory: memory,
                         },
                     ));
@@ -618,22 +624,34 @@ fn evaluate_predicate_truth(
             value,
         } => predicate_ordering_truth(binding_property(binding, variable, property), *op, value),
         Predicate::ExpressionEq { expression, value } => {
-            let actual = evaluate(expression)?;
-            let expected = evaluate(value)?;
-            predicate_comparison_truth(
-                Some(actual.as_ref()),
-                expected.as_ref(),
-                |actual, expected| actual == expected,
-            )
+            if let Some(truth) =
+                evaluate_entity_equality_truth(expression, value, binding, catalog, &evaluate)?
+            {
+                truth
+            } else {
+                let actual = evaluate(expression)?;
+                let expected = evaluate(value)?;
+                predicate_comparison_truth(
+                    Some(actual.as_ref()),
+                    expected.as_ref(),
+                    |actual, expected| actual == expected,
+                )
+            }
         }
         Predicate::ExpressionNotEq { expression, value } => {
-            let actual = evaluate(expression)?;
-            let expected = evaluate(value)?;
-            predicate_comparison_truth(
-                Some(actual.as_ref()),
-                expected.as_ref(),
-                |actual, expected| actual != expected,
-            )
+            if let Some(truth) =
+                evaluate_entity_equality_truth(expression, value, binding, catalog, &evaluate)?
+            {
+                truth.not()
+            } else {
+                let actual = evaluate(expression)?;
+                let expected = evaluate(value)?;
+                predicate_comparison_truth(
+                    Some(actual.as_ref()),
+                    expected.as_ref(),
+                    |actual, expected| actual != expected,
+                )
+            }
         }
         Predicate::ExpressionCompare {
             expression,
@@ -671,8 +689,18 @@ fn evaluate_predicate_truth(
             }
         }
         Predicate::ExpressionIn { expression, values } => {
-            let actual = evaluate(expression)?;
-            predicate_in_truth_prepared(predicate, Some(actual.as_ref()), values, context)
+            let prepared = context
+                .prepared
+                .and_then(|prepared| prepared.find_in_set(predicate))
+                .map(|set| (set.has_null, set.has_map));
+            if let Some(truth) =
+                evaluate_entity_predicate_in(expression, values, binding, catalog, prepared)?
+            {
+                truth
+            } else {
+                let actual = evaluate(expression)?;
+                predicate_in_truth_prepared(predicate, Some(actual.as_ref()), values, context)
+            }
         }
         Predicate::PropertyListContains {
             variable,

@@ -360,3 +360,200 @@ fn constant_in_lists_keep_index_multi_seek() {
         .unwrap();
     assert_eq!(column(&output, "id"), strings(&["m1", "m3"]));
 }
+
+#[test]
+fn entity_identity_comparisons_handle_node_vs_rel_optional_nulls_and_partial_maps() {
+    let mut db = Database::new();
+    run(
+        &mut db,
+        &[
+            "CREATE (:Person {id: 1, name: 'Alice', bio: 'wide-a'})",
+            "CREATE (:Person {id: 2, name: 'Bob', bio: 'wide-b'})",
+            "MATCH (a:Person {id: 1}), (b:Person {id: 2}) CREATE (a)-[:KNOWS {since: 2020}]->(b)",
+            "MATCH (a:Person {id: 1}) CREATE (a)-[:KNOWS {since: 2021}]->(a)",
+        ],
+    );
+
+    // Node vs relationship (first node and first rel both have low internal ids):
+    // `a = r` is false, `a <> r` is true, `a IN [r]` is false, `a IN [r, null]` is NULL.
+    let output = db
+        .query(
+            "MATCH (a:Person {id: 1})-[r:KNOWS]->(b:Person {id: 2}) \
+             RETURN a = r AS eq_nr, a <> r AS neq_nr, a IN [r] AS in_r, \
+             a IN [r, null] AS in_r_null, a IN [r, a] AS in_ra, \
+             r IN [a, r] AS r_in_ar, r = r AS eq_rr",
+        )
+        .unwrap();
+    assert_eq!(output.rows.len(), 1);
+    let row = &output.rows[0];
+    assert_eq!(row["eq_nr"], Value::Bool(false));
+    assert_eq!(row["neq_nr"], Value::Bool(true));
+    assert_eq!(row["in_r"], Value::Bool(false));
+    assert_eq!(row["in_r_null"], Value::Null);
+    assert_eq!(row["in_ra"], Value::Bool(true));
+    assert_eq!(row["r_in_ar"], Value::Bool(true));
+    assert_eq!(row["eq_rr"], Value::Bool(true));
+
+    // Self-loop with asymmetric property projections (`a` reads `name`, `b` is `{}`):
+    // identity comparison matches the same node despite different projected fields.
+    let output = db
+        .query("MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a = b RETURN a.name AS name")
+        .unwrap();
+    assert_eq!(column(&output, "name"), strings(&["Alice"]));
+
+    // OPTIONAL MATCH NULL binding in `=`, `<>`, `IN`, `NOT IN`, and `IS NULL`.
+    let output = db
+        .query(
+            "MATCH (a:Person {id: 1}) \
+             OPTIONAL MATCH (a)-[:MISSING]->(missing:Person) \
+             MATCH (x:Person) \
+             RETURN x.id AS id, x = missing AS eq_m, x <> missing AS neq_m, \
+             x IN [a, missing] AS in_am, x IN [missing, a] AS in_ma, \
+             missing IN [a, x] AS m_in_ax, missing IN [] AS m_in_empty, \
+             missing IS NULL AS m_is_null, x IS NULL AS x_is_null \
+             ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(output.rows.len(), 2);
+    // x = a (id 1): matches `a` even with `missing` (NULL) in the list.
+    assert_eq!(output.rows[0]["eq_m"], Value::Null);
+    assert_eq!(output.rows[0]["neq_m"], Value::Null);
+    assert_eq!(output.rows[0]["in_am"], Value::Bool(true));
+    assert_eq!(output.rows[0]["in_ma"], Value::Bool(true));
+    assert_eq!(output.rows[0]["m_in_ax"], Value::Null);
+    assert_eq!(output.rows[0]["m_in_empty"], Value::Bool(false));
+    assert_eq!(output.rows[0]["m_is_null"], Value::Bool(true));
+    assert_eq!(output.rows[0]["x_is_null"], Value::Bool(false));
+    // x = b (id 2): misses `a` and sees `missing` (NULL) -> NULL.
+    assert_eq!(output.rows[1]["in_am"], Value::Null);
+    assert_eq!(output.rows[1]["in_ma"], Value::Null);
+    assert_eq!(output.rows[1]["m_in_empty"], Value::Bool(false));
+
+    // `WHERE NOT x IN [a, missing]` must drop the unknown row (x = b) too.
+    let output = db
+        .query(
+            "MATCH (a:Person {id: 1}) \
+             OPTIONAL MATCH (a)-[:MISSING]->(missing:Person) \
+             MATCH (x:Person) WHERE NOT x IN [a, missing] \
+             RETURN x.id AS id",
+        )
+        .unwrap();
+    assert!(output.rows.is_empty(), "{:?}", output.rows);
+
+    // Zero-alloc `node IN list_column` with a native graph slot (`WITH DISTINCT`)
+    // must match an exact map and reject handcrafted partial/mismatched maps.
+    let output = db
+        .query(
+            "MATCH (a:Person {id: 1}) \
+             WITH DISTINCT a, \
+             [{_id: id(a)}, {_id: id(a), labels: ['Person'], name: 'Wrong'}] AS fakes, \
+             [{_id: id(a), labels: ['Person'], id: 1, name: 'Alice', bio: 'wide-a'}] AS exact \
+             RETURN a IN fakes AS matched_fake, a IN exact AS matched_exact",
+        )
+        .unwrap();
+    assert_eq!(output.rows[0]["matched_fake"], Value::Bool(false));
+    assert_eq!(output.rows[0]["matched_exact"], Value::Bool(true));
+
+    // Trailing element errors in `a IN [a, 1 / 0]` remain observable even after
+    // matching `a`, whereas simple `CASE` short-circuits on match and errors on
+    // subsequent unreached-only-when-matched branches.
+    assert!(db
+        .query("MATCH (a:Person {id: 1}) RETURN a IN [a, 1 / 0] AS bad")
+        .is_err());
+    let output = db
+        .query(
+            "MATCH (a:Person {id: 1}) \
+             RETURN CASE a WHEN a THEN 1 WHEN 1 / 0 THEN 2 ELSE 3 END AS v",
+        )
+        .unwrap();
+    assert_eq!(output.rows[0]["v"], Value::Int(1));
+    assert!(db
+        .query(
+            "MATCH (a:Person {id: 1}) \
+             OPTIONAL MATCH (a)-[:MISSING]->(m:Person) \
+             RETURN CASE m WHEN a THEN 1 WHEN 1 / 0 THEN 2 ELSE 3 END AS v"
+        )
+        .is_err());
+
+    // Plan cache reuse when an OPTIONAL MATCH binding flips between Node and Null
+    // across executions of the same parameterized query.
+    let opt_query = "MATCH (a:Person {id: $id}) \
+                     OPTIONAL MATCH (a)-[:KNOWS]->(opt:Person {id: 2}) \
+                     MATCH (x:Person) \
+                     RETURN x.id AS xid, x = opt AS eq_opt, x IN [a, opt] AS in_a_opt, \
+                     CASE x WHEN opt THEN 1 WHEN a THEN 2 ELSE 0 END AS bucket \
+                     ORDER BY xid";
+    // First run (`id: 1`): `opt` is bound to Bob (id 2).
+    let run1 = db
+        .query_with_params(opt_query, &BTreeMap::from([("id".into(), Value::Int(1))]))
+        .unwrap();
+    assert_eq!(run1.rows.len(), 2);
+    assert_eq!(run1.rows[0]["eq_opt"], Value::Bool(false));
+    assert_eq!(run1.rows[0]["in_a_opt"], Value::Bool(true));
+    assert_eq!(run1.rows[0]["bucket"], Value::Int(2));
+    assert_eq!(run1.rows[1]["eq_opt"], Value::Bool(true));
+    assert_eq!(run1.rows[1]["in_a_opt"], Value::Bool(true));
+    assert_eq!(run1.rows[1]["bucket"], Value::Int(1));
+    // Second run (`id: 2`, cached plan): `opt` is NULL (Bob has no outgoing KNOWS).
+    let run2 = db
+        .query_with_params(opt_query, &BTreeMap::from([("id".into(), Value::Int(2))]))
+        .unwrap();
+    assert_eq!(run2.rows.len(), 2);
+    assert_eq!(run2.rows[0]["eq_opt"], Value::Null);
+    assert_eq!(run2.rows[0]["in_a_opt"], Value::Null);
+    assert_eq!(run2.rows[0]["bucket"], Value::Int(0));
+    assert_eq!(run2.rows[1]["eq_opt"], Value::Null);
+    assert_eq!(run2.rows[1]["in_a_opt"], Value::Bool(true));
+    assert_eq!(run2.rows[1]["bucket"], Value::Int(2));
+
+    // Plan cache safety for `WHERE a IN $list` and `WHERE a = $val` across
+    // empty/scalar/null/exact-map parameter shapes.
+    let alice_id = db
+        .query("MATCH (a:Person {id: 1}) RETURN id(a) AS nid")
+        .unwrap()
+        .rows[0]["nid"]
+        .clone();
+    let exact_alice_map = Value::Map(BTreeMap::from([
+        ("_id".into(), alice_id.clone()),
+        (
+            "labels".into(),
+            Value::List(vec![Value::String("Person".into())]),
+        ),
+        ("id".into(), Value::Int(1)),
+        ("name".into(), Value::String("Alice".into())),
+        ("bio".into(), Value::String("wide-a".into())),
+    ]));
+    let partial_alice_map = Value::Map(BTreeMap::from([
+        ("_id".into(), alice_id),
+        (
+            "labels".into(),
+            Value::List(vec![Value::String("Person".into())]),
+        ),
+    ]));
+
+    let in_param_query = "MATCH (a:Person) WHERE a IN $list RETURN a.name AS name";
+    for (list, expected_names) in [
+        (Value::List(Vec::new()), vec![]),
+        (Value::List(vec![Value::Int(1), Value::Null]), vec![]),
+        (Value::List(vec![partial_alice_map.clone()]), vec![]),
+        (Value::List(vec![exact_alice_map.clone()]), vec!["Alice"]),
+    ] {
+        let out = db
+            .query_with_params(in_param_query, &BTreeMap::from([("list".into(), list)]))
+            .unwrap();
+        assert_eq!(column(&out, "name"), strings(&expected_names));
+    }
+
+    let eq_param_query = "MATCH (a:Person) WHERE a = $val RETURN a.name AS name";
+    for (val, expected_names) in [
+        (Value::Null, vec![]),
+        (Value::Int(1), vec![]),
+        (partial_alice_map, vec![]),
+        (exact_alice_map, vec!["Alice"]),
+    ] {
+        let out = db
+            .query_with_params(eq_param_query, &BTreeMap::from([("val".into(), val)]))
+            .unwrap();
+        assert_eq!(column(&out, "name"), strings(&expected_names));
+    }
+}
