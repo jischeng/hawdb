@@ -602,12 +602,54 @@ pub(super) fn row_value_expression(value: ValueExpression) -> Result<ScalarExpre
         ValueExpressionKind::BindingProperty { variable, property } => {
             ScalarExpressionKind::Property { variable, property }
         }
+        ValueExpressionKind::BindingIndex { variable, index } => ScalarExpressionKind::ListIndex {
+            list: Box::new(AstNode {
+                kind: ScalarExpressionKind::Variable(variable),
+                span,
+            }),
+            index: Box::new(AstNode::synthetic(ScalarExpressionKind::Value(
+                AstNode::synthetic(ValueExpressionKind::Literal(Value::Int(index))),
+            ))),
+        },
         ValueExpressionKind::List(values) => ScalarExpressionKind::List(
             values
                 .into_iter()
                 .map(row_value_expression)
                 .collect::<Result<_>>()?,
         ),
+        ValueExpressionKind::Conversion { function, argument }
+            if argument.kind.reads_row_binding() =>
+        {
+            ScalarExpressionKind::Conversion {
+                function,
+                argument: Box::new(row_value_expression(*argument)?),
+            }
+        }
+        ValueExpressionKind::Temporal {
+            function,
+            arguments,
+        } if arguments
+            .iter()
+            .any(|argument| argument.kind.reads_row_binding()) =>
+        {
+            ScalarExpressionKind::TemporalFunction {
+                function,
+                arguments: arguments
+                    .into_iter()
+                    .map(row_value_expression)
+                    .collect::<Result<_>>()?,
+            }
+        }
+        ValueExpressionKind::Map(entries)
+            if entries.values().any(|entry| entry.kind.reads_row_binding()) =>
+        {
+            ScalarExpressionKind::MapLiteral(
+                entries
+                    .into_iter()
+                    .map(|(key, entry)| Ok((key, row_value_expression(entry)?)))
+                    .collect::<Result<_>>()?,
+            )
+        }
         ValueExpressionKind::Timestamp(ref inner) if inner.reads_row_binding() => {
             return Err(HawDBError::Semantic(
                 "row-bound timestamp conversion in value expressions is not supported".into(),

@@ -49,7 +49,7 @@ RETURN line[0] AS first, size(line) AS fields;
 | Record shorter than header | — | Missing columns are `NULL` |
 | Record longer than header | — | Extra fields are ignored |
 
-Values are always strings or `NULL`. Convert them explicitly with `toInteger`, `toFloat`, `toBoolean`, or `toString`. Repeated header names return an error.
+Values are always strings or `NULL`. Convert them explicitly with `toInteger`, `toFloat`, `toBoolean`, `toString`, or temporal constructors (`date`, `localtime`, `localdatetime`, `datetime`, `duration`). Repeated header names return an error.
 
 ## Full database import (Logical Dump)
 

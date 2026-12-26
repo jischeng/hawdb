@@ -322,3 +322,141 @@ fn deep_arithmetic_and_postfix_chains_are_bounded() {
         .to_string();
     assert!(error.contains("nesting exceeds limit"), "{error}");
 }
+
+#[test]
+fn temporal_value_arguments_accept_row_indexes_conversions_and_maps() {
+    let parsed = pipeline(
+        "LOAD CSV WITH HEADERS FROM $f AS row \
+         CREATE (:Event { \
+             d: date(row.d), \
+             built: date({year: toInteger(row.y), month: toInteger(row.m), day: toInteger(row.day)}), \
+             epoch: datetime.fromepochmillis(toInteger(row.ms)), \
+             text: toString(date(row.d)) \
+         })",
+    );
+    let ClauseKind::Create(patterns) = &parsed.clauses[1].kind else {
+        panic!("expected CREATE");
+    };
+    let properties = &patterns[0].first.properties;
+    assert!(matches!(
+        &properties["d"].kind,
+        ValueExpressionKind::Temporal {
+            function: TemporalFunction::Construct(TemporalKind::Date),
+            arguments,
+        } if matches!(&arguments[0].kind, ValueExpressionKind::BindingProperty { variable, property } if variable == "row" && property == "d")
+    ));
+    assert!(matches!(
+        &properties["built"].kind,
+        ValueExpressionKind::Temporal {
+            function: TemporalFunction::Construct(TemporalKind::Date),
+            arguments,
+        } if matches!(&arguments[0].kind, ValueExpressionKind::Map(entries)
+            if matches!(entries["year"].kind, ValueExpressionKind::Conversion { .. })
+            && entries.len() == 3)
+    ));
+    assert!(matches!(
+        &properties["epoch"].kind,
+        ValueExpressionKind::Temporal {
+            function: TemporalFunction::DateTimeFromEpochMillis,
+            arguments,
+        } if matches!(arguments[0].kind, ValueExpressionKind::Conversion { .. })
+    ));
+    assert!(matches!(
+        &properties["text"].kind,
+        ValueExpressionKind::Conversion { argument, .. }
+            if matches!(argument.kind, ValueExpressionKind::Temporal { .. })
+    ));
+
+    let list_parsed = pipeline(
+        "LOAD CSV FROM $f AS line \
+         MERGE (e:Event {day: date(line[0])}) \
+         ON CREATE SET e.at = datetime({epochMillis: toInteger(line[1])})",
+    );
+    let ClauseKind::Merge {
+        pattern, on_create, ..
+    } = &list_parsed.clauses[1].kind
+    else {
+        panic!("expected MERGE");
+    };
+    assert!(matches!(
+        &pattern.first.properties["day"].kind,
+        ValueExpressionKind::Temporal {
+            function: TemporalFunction::Construct(TemporalKind::Date),
+            arguments,
+        } if matches!(&arguments[0].kind, ValueExpressionKind::BindingIndex { variable, index } if variable == "line" && *index == 0)
+    ));
+    assert!(matches!(
+        &on_create[0].value,
+        SetValueExpression::Value(value) if matches!(&value.kind, ValueExpressionKind::Temporal {
+            function: TemporalFunction::Construct(TemporalKind::DateTime),
+            arguments,
+        } if matches!(&arguments[0].kind, ValueExpressionKind::Map(entries) if entries.contains_key("epochMillis")))
+    ));
+
+    // Backtick-quoted row variable with index works inside conversions and maps too.
+    let quoted = pipeline(
+        "LOAD CSV FROM $f AS `line` \
+         CREATE (:Event { \
+             d: date(`line`[0]), \
+             built: date({year: toInteger(`line`[1]), month: 1, day: 1}), \
+             epoch: datetime.fromepochmillis(toInteger(`line`[2])) \
+         })",
+    );
+    let ClauseKind::Create(quoted_patterns) = &quoted.clauses[1].kind else {
+        panic!("expected CREATE");
+    };
+    assert!(matches!(
+        &quoted_patterns[0].first.properties["built"].kind,
+        ValueExpressionKind::Temporal { arguments, .. }
+            if matches!(&arguments[0].kind, ValueExpressionKind::Map(entries)
+                if matches!(&entries["year"].kind, ValueExpressionKind::Conversion { argument, .. }
+                    if matches!(&argument.kind, ValueExpressionKind::BindingIndex { variable, index: 1 } if variable == "line")))
+    ));
+
+    // Specialized reserved CASE fallback lowers `v_property_value` via captured CST
+    // rules so `null.y` and `null[0]` stay literal accesses instead of unknown variables.
+    for query in [
+        "MATCH (n:E) RETURN CASE WHEN null.x IS NOT NULL THEN null.x ELSE date(toString(null.y)) END",
+        "MATCH (n:E) RETURN CASE WHEN null.x IS NOT NULL THEN null.x ELSE date(null[0]) END",
+    ] {
+        let parsed = pipeline(query);
+        let debug = format!("{parsed:?}");
+        assert!(
+            !debug.contains("variable: \"null\""),
+            "reserved literal 'null' must not become a variable in {query}: {debug}"
+        );
+    }
+
+    // Deeply nested temporal/conversion/map value arguments stay bounded by depth limit.
+    let mut nested_conv = "row.d".to_string();
+    for _ in 0..40 {
+        nested_conv = format!("date(toString({nested_conv}))");
+    }
+    let err = parse(&format!(
+        "LOAD CSV WITH HEADERS FROM $f AS row CREATE (:E {{d: {nested_conv}}})"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("nesting exceeds limit"), "{err}");
+
+    let mut nested_map = "toInteger(row.x)".to_string();
+    for _ in 0..70 {
+        nested_map = format!("{{a: {nested_map}}}");
+    }
+    let err = parse(&format!(
+        "LOAD CSV WITH HEADERS FROM $f AS row CREATE (:E {{d: date({nested_map})}})"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("nesting exceeds limit"), "{err}");
+
+    // Malformed temporal value arguments produce clean parse errors.
+    for bad in [
+        "LOAD CSV WITH HEADERS FROM $f AS row CREATE (:E {d: date(toInteger(row.x)})",
+        "LOAD CSV FROM $f AS line CREATE (:E {d: date(line[abc])})",
+        "LOAD CSV FROM $f AS line CREATE (:E {d: date(line[1.5])})",
+        "LOAD CSV WITH HEADERS FROM $f AS row CREATE (:E {d: date({year: toInteger(row.y, month: 1})})",
+    ] {
+        assert!(parse(bad).is_err(), "expected parse error for {bad}");
+    }
+}

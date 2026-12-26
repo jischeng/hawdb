@@ -160,6 +160,7 @@ fn bind_row_mutation(
         source,
         row_variable,
         parameters,
+        allow_whole_row: false,
     };
     match &mutation.kind {
         ClauseKind::Create(patterns) => {
@@ -255,6 +256,7 @@ struct RowContext<'a> {
     source: &'a str,
     row_variable: &'a str,
     parameters: &'a BTreeMap<String, Value>,
+    allow_whole_row: bool,
 }
 
 impl RowContext<'_> {
@@ -311,6 +313,11 @@ impl RowContext<'_> {
     fn value(&self, value: &ValueExpression) -> Result<BatchMutationValue> {
         let (source, row_variable) = (self.source, self.row_variable);
         match &value.kind {
+            ValueExpressionKind::Binding(variable)
+                if self.allow_whole_row && !row_variable.is_empty() && variable == row_variable =>
+            {
+                Ok(BatchMutationValue::Row)
+            }
             ValueExpressionKind::BindingProperty { variable, property } => {
                 if variable != row_variable {
                     return Err(HawDBError::Semantic(format!(
@@ -338,22 +345,109 @@ impl RowContext<'_> {
                     },
                 })
             }
+            ValueExpressionKind::Temporal {
+                function,
+                arguments,
+            } => {
+                let (min, max) = function.arity();
+                if !(min..=max).contains(&arguments.len()) {
+                    let expected = if min == max {
+                        min.to_string()
+                    } else {
+                        format!("{min} or {max}")
+                    };
+                    return Err(HawDBError::Semantic(format!(
+                        "{}() expects {expected} argument(s), got {}",
+                        function.function_name(),
+                        arguments.len()
+                    )));
+                }
+                let bound = arguments
+                    .iter()
+                    .map(|argument| self.value(argument))
+                    .collect::<Result<Vec<_>>>()?;
+                let static_arguments = bound
+                    .iter()
+                    .map(|argument| match argument {
+                        BatchMutationValue::Static(value) => Some(value.clone()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(static_arguments) = static_arguments
+                    && !temporal_arguments_read_clock(*function, &static_arguments)
+                {
+                    let evaluated = hawdb_core::temporal::evaluate(
+                        *function,
+                        &static_arguments,
+                        hawdb_core::temporal::statement_now(),
+                    )
+                    .map_err(|error| HawDBError::Semantic(error.to_string()))?;
+                    Ok(BatchMutationValue::Static(evaluated))
+                } else {
+                    Ok(BatchMutationValue::Temporal {
+                        function: *function,
+                        arguments: bound,
+                    })
+                }
+            }
+            ValueExpressionKind::Map(entries) => {
+                let bound = entries
+                    .iter()
+                    .map(|(key, entry)| Ok((key.clone(), self.value(entry)?)))
+                    .collect::<Result<BTreeMap<_, _>>>()?;
+                if bound
+                    .values()
+                    .all(|entry| matches!(entry, BatchMutationValue::Static(_)))
+                {
+                    let map = bound
+                        .into_iter()
+                        .map(|(key, entry)| match entry {
+                            BatchMutationValue::Static(value) => (key, value),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    Ok(BatchMutationValue::Static(Value::Map(map)))
+                } else {
+                    Ok(BatchMutationValue::Map(bound))
+                }
+            }
             _ => bind_value(value, self.parameters).map(BatchMutationValue::Static),
         }
     }
 }
 
-/// One `UNWIND` row value: `row.key`, `row[index]`, a conversion of them, or
-/// a value bound when the statement is planned.
+/// Whether a temporal call with statically bound arguments still reads the
+/// statement clock (0-arg constructor, or constructor map whose non-NULL keys
+/// are all `timezone`, such as `{timezone: '+02:00'}`, `{}`, or `{year: NULL}`).
+fn temporal_arguments_read_clock(
+    function: hawdb_core::TemporalFunction,
+    arguments: &[Value],
+) -> bool {
+    function.reads_clock(arguments.len())
+        || (matches!(function, hawdb_core::TemporalFunction::Construct(_))
+            && arguments.iter().any(|value| match value {
+                Value::Map(map) => map
+                    .iter()
+                    .filter(|(_, entry)| !matches!(entry, Value::Null))
+                    .all(|(key, _)| key.eq_ignore_ascii_case("timezone")),
+                _ => false,
+            }))
+}
+
+/// One `UNWIND` row value for relationship batch mutations: the row itself,
+/// `row.key`, `row[index]`, a conversion/temporal call of them, or a value
+/// bound when the statement is planned.
 fn bind_batch_value(
     value: &ValueExpression,
     row_variable: &str,
     parameters: &BTreeMap<String, Value>,
+    allow_whole_row: bool,
 ) -> Result<BatchMutationValue> {
     RowContext {
         source: "UNWIND",
         row_variable,
         parameters,
+        allow_whole_row,
     }
     .value(value)
 }

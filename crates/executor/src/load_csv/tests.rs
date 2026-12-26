@@ -700,6 +700,159 @@ mod mutations {
         .unwrap_err();
         assert!(error.to_string().contains("cancel"), "{error}");
     }
+
+    #[test]
+    fn temporal_values_evaluate_under_statement_clock_with_read_null_and_error_rules() {
+        use hawdb_core::temporal::{self, TemporalFunction, TemporalKind};
+
+        let pinned = temporal::parse_datetime("2026-10-30T12:34:56Z").unwrap();
+        let operation = create(&[
+            (
+                "day",
+                BatchMutationValue::Temporal {
+                    function: TemporalFunction::Construct(TemporalKind::Date),
+                    arguments: vec![BatchMutationValue::RowProperty("day".to_string())],
+                },
+            ),
+            (
+                "built",
+                BatchMutationValue::Temporal {
+                    function: TemporalFunction::Construct(TemporalKind::Date),
+                    arguments: vec![BatchMutationValue::Map(BTreeMap::from([
+                        ("year".to_string(), converted("y")),
+                        (
+                            "month".to_string(),
+                            BatchMutationValue::Static(Value::Int(1)),
+                        ),
+                        ("day".to_string(), BatchMutationValue::Static(Value::Int(2))),
+                    ]))],
+                },
+            ),
+            (
+                "zoned_now",
+                BatchMutationValue::Temporal {
+                    function: TemporalFunction::Construct(TemporalKind::DateTime),
+                    arguments: vec![BatchMutationValue::Map(BTreeMap::from([(
+                        "timezone".to_string(),
+                        BatchMutationValue::RowProperty("tz".to_string()),
+                    )]))],
+                },
+            ),
+            (
+                "span",
+                BatchMutationValue::Temporal {
+                    function: TemporalFunction::DurationBetween,
+                    arguments: vec![
+                        BatchMutationValue::Temporal {
+                            function: TemporalFunction::Construct(TemporalKind::Date),
+                            arguments: vec![BatchMutationValue::RowProperty("a".to_string())],
+                        },
+                        BatchMutationValue::Temporal {
+                            function: TemporalFunction::Construct(TemporalKind::Date),
+                            arguments: vec![BatchMutationValue::RowProperty("b".to_string())],
+                        },
+                    ],
+                },
+            ),
+        ]);
+
+        // Row 2 has empty `day` (NULL omitted) and NULL `a` with invalid `b`:
+        // left-to-right NULL short-circuit returns NULL like the read path.
+        let staged = temporal::with_statement_clock(pinned, || {
+            materialize_load_csv_mutations(
+                &mut csv(
+                    "day,y,tz,a,b\n2026-10-30,2025,+02:00,2026-10-01,2026-10-10\n,2024,-05:00,,not-a-date\n",
+                    true,
+                ),
+                "row",
+                &operation,
+                MutationLimits::default(),
+                &ledger(),
+                None,
+            )
+            .unwrap()
+        });
+        let mutations = staged.mutations();
+        assert_eq!(mutations.len(), 2);
+        let GraphMutation::CreateNode { properties: p0, .. } = &mutations[0] else {
+            panic!("{mutations:?}");
+        };
+        assert_eq!(
+            p0["day"],
+            Value::Date(temporal::parse_date("2026-10-30").unwrap())
+        );
+        assert_eq!(
+            p0["built"],
+            Value::Date(temporal::parse_date("2025-01-02").unwrap())
+        );
+        assert_eq!(
+            p0["zoned_now"],
+            Value::DateTime(temporal::parse_datetime("2026-10-30T14:34:56+02:00").unwrap())
+        );
+        assert_eq!(
+            p0["span"],
+            Value::duration(temporal::parse_duration("P9D").unwrap())
+        );
+
+        let GraphMutation::CreateNode { properties: p1, .. } = &mutations[1] else {
+            panic!("{mutations:?}");
+        };
+        assert!(!p1.contains_key("day"));
+        assert!(!p1.contains_key("span"));
+        assert_eq!(
+            p1["built"],
+            Value::Date(temporal::parse_date("2024-01-02").unwrap())
+        );
+        assert_eq!(
+            p1["zoned_now"],
+            Value::DateTime(temporal::parse_datetime("2026-10-30T07:34:56-05:00").unwrap())
+        );
+
+        // Invalid temporal text on row 2 fails staging with an Execution error.
+        let error = materialize_load_csv_mutations(
+            &mut csv("day\n2026-10-30\n2026-02-30\n", true),
+            "row",
+            &create(&[(
+                "day",
+                BatchMutationValue::Temporal {
+                    function: TemporalFunction::Construct(TemporalKind::Date),
+                    arguments: vec![BatchMutationValue::RowProperty("day".to_string())],
+                },
+            )]),
+            MutationLimits::default(),
+            &ledger(),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, HawDBError::Execution(_)), "{error:?}");
+
+        // Wrong arity must still fail even when a leading row argument is NULL.
+        let arity_error = materialize_load_csv_mutations(
+            &mut csv("a,b\n,2026-10-30\n", true),
+            "row",
+            &create(&[(
+                "day",
+                BatchMutationValue::Temporal {
+                    function: TemporalFunction::Construct(TemporalKind::Date),
+                    arguments: vec![
+                        BatchMutationValue::RowProperty("a".to_string()),
+                        BatchMutationValue::RowProperty("b".to_string()),
+                    ],
+                },
+            )]),
+            MutationLimits::default(),
+            &ledger(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(arity_error, HawDBError::Execution(_))
+                && arity_error
+                    .to_string()
+                    .contains("expects 0 or 1 argument(s), got 2"),
+            "{arity_error:?}"
+        );
+    }
 }
 
 #[test]

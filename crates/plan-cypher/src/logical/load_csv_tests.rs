@@ -309,3 +309,341 @@ fn load_csv_plans_report_their_retained_heap_bytes() {
         Some(source_bytes + operation_bytes)
     );
 }
+
+#[test]
+fn batch_mutations_bind_temporal_constructors_maps_and_static_folding() {
+    use hawdb_core::{RetainedHeapBytes, TemporalFunction, TemporalKind};
+
+    let plan = plan(
+        "LOAD CSV WITH HEADERS FROM $f AS row \
+         CREATE (:Event { \
+             d: date(row.d), \
+             built: date({year: toInteger(row.y), month: 10, day: toInteger(row.day)}), \
+             trunc: date.truncate('month', date(row.d)), \
+             span: duration.between(date(row.start), date(row.end)), \
+             fixed: date('2026-10-30') \
+         })",
+    );
+    let LogicalPlan::LoadCsvMutation { operation, .. } = plan else {
+        panic!("{plan:?}");
+    };
+    let expected_date = BatchMutationValue::Temporal {
+        function: TemporalFunction::Construct(TemporalKind::Date),
+        arguments: vec![row("d")],
+    };
+    let expected_built = BatchMutationValue::Temporal {
+        function: TemporalFunction::Construct(TemporalKind::Date),
+        arguments: vec![BatchMutationValue::Map(BTreeMap::from([
+            ("day".to_string(), to_integer(row("day"))),
+            (
+                "month".to_string(),
+                BatchMutationValue::Static(Value::Int(10)),
+            ),
+            ("year".to_string(), to_integer(row("y"))),
+        ]))],
+    };
+    let expected_trunc = BatchMutationValue::Temporal {
+        function: TemporalFunction::Truncate(TemporalKind::Date),
+        arguments: vec![
+            BatchMutationValue::Static(Value::String("month".to_string())),
+            expected_date.clone(),
+        ],
+    };
+    let expected_span = BatchMutationValue::Temporal {
+        function: TemporalFunction::DurationBetween,
+        arguments: vec![
+            BatchMutationValue::Temporal {
+                function: TemporalFunction::Construct(TemporalKind::Date),
+                arguments: vec![row("start")],
+            },
+            BatchMutationValue::Temporal {
+                function: TemporalFunction::Construct(TemporalKind::Date),
+                arguments: vec![row("end")],
+            },
+        ],
+    };
+    assert_eq!(
+        operation,
+        BatchMutationOperation::CreateNode {
+            label: "Event".to_string(),
+            properties: BTreeMap::from([
+                ("built".to_string(), expected_built.clone()),
+                ("d".to_string(), expected_date.clone()),
+                (
+                    "fixed".to_string(),
+                    BatchMutationValue::Static(Value::Date(
+                        hawdb_core::temporal::parse_date("2026-10-30").unwrap()
+                    )),
+                ),
+                ("span".to_string(), expected_span),
+                ("trunc".to_string(), expected_trunc),
+            ]),
+        }
+    );
+
+    // Retained heap accounting covers Temporal argument Vecs and Map trees.
+    assert!(
+        expected_date.retained_heap_bytes().unwrap()
+            >= std::mem::size_of::<BatchMutationValue>() + "d".len()
+    );
+    assert!(
+        expected_built.retained_heap_bytes().unwrap()
+            > expected_date.retained_heap_bytes().unwrap()
+    );
+
+    // Fingerprints distinguish different temporal functions and map keys.
+    let physical = |value: BatchMutationValue| crate::PhysicalPlan::LoadCsvMutation {
+        source: LoadCsvSource {
+            location: CsvLocation::Parameter("f".to_string()),
+            with_headers: true,
+            field_terminator: b',',
+            variable: "row".to_string(),
+        },
+        operation: BatchMutationOperation::CreateNode {
+            label: "Event".to_string(),
+            properties: BTreeMap::from([("v".to_string(), value)]),
+        },
+    };
+    let date_fp = physical(expected_date).instance_fingerprint();
+    let datetime_fp = physical(BatchMutationValue::Temporal {
+        function: TemporalFunction::Construct(TemporalKind::DateTime),
+        arguments: vec![row("d")],
+    })
+    .instance_fingerprint();
+    let built_fp = physical(expected_built).instance_fingerprint();
+    assert_ne!(date_fp, datetime_fp);
+    assert_ne!(date_fp, built_fp);
+    assert!(date_fp.contains("date(row.1:d)"), "{date_fp}");
+    assert!(
+        built_fp.contains(
+            "date({3:day:toInteger(row.3:day),5:month:int:10,4:year:toInteger(row.1:y)})"
+        ),
+        "{built_fp}"
+    );
+
+    // Wrong row variable inside temporal / map arguments fails with a semantic error.
+    for query in [
+        "LOAD CSV WITH HEADERS FROM $f AS row CREATE (:Event {d: date(other.d)})",
+        "LOAD CSV WITH HEADERS FROM $f AS row CREATE (:Event {d: date({year: toInteger(other.y), month: 1, day: 1})})",
+        "LOAD CSV FROM $f AS line CREATE (:Event {d: date(other[0])})",
+    ] {
+        let error = plan_query(query, &BTreeMap::new()).unwrap_err();
+        assert!(matches!(error, HawDBError::Semantic(_)), "{query}: {error:?}");
+        assert!(
+            error.to_string().contains("does not reference row variable"),
+            "{query}: {error}"
+        );
+    }
+
+    // UNWIND relationship MERGE supports temporal functions in WHERE endpoint filters
+    // and ON CREATE SET on the batch path.
+    let parameters = BTreeMap::from([(
+        "rows".to_string(),
+        Value::List(vec![Value::Map(BTreeMap::from([
+            ("a".to_string(), Value::String("2026-10-30".to_string())),
+            ("b".to_string(), Value::String("2026-10-31".to_string())),
+            (
+                "ts".to_string(),
+                Value::String("2026-10-30T12:00:00Z".to_string()),
+            ),
+        ]))]),
+    )]);
+    let merge_plan = plan_query(
+        "UNWIND $rows AS row \
+         MATCH (a:Event), (b:Event) \
+         WHERE a.day = date(row.a) AND b.day = date(row.b) \
+         MERGE (a)-[r:FOLLOWS]->(b) \
+         ON CREATE SET r.at = datetime(row.ts)",
+        &parameters,
+    )
+    .unwrap();
+    let LogicalPlan::UnwindMutation {
+        operation: BatchMutationOperation::MergeRelationship(merge),
+        ..
+    } = merge_plan
+    else {
+        panic!("expected batch MergeRelationship, got {merge_plan:?}");
+    };
+    assert_eq!(
+        merge.source_properties["day"],
+        BatchMutationValue::Temporal {
+            function: TemporalFunction::Construct(TemporalKind::Date),
+            arguments: vec![row("a")],
+        }
+    );
+    assert_eq!(
+        merge.target_properties["day"],
+        BatchMutationValue::Temporal {
+            function: TemporalFunction::Construct(TemporalKind::Date),
+            arguments: vec![row("b")],
+        }
+    );
+    assert_eq!(
+        merge.on_create_properties["at"],
+        BatchMutationValue::Temporal {
+            function: TemporalFunction::Construct(TemporalKind::DateTime),
+            arguments: vec![row("ts")],
+        }
+    );
+
+    // Clock-reading temporal calls (0-arg, timezone-only map, empty map, or
+    // map whose non-NULL entries are all timezone) must not fold at plan time.
+    let clock_plan = plan_query(
+        "LOAD CSV WITH HEADERS FROM $f AS row \
+         CREATE (:ClockCheck { \
+             now: datetime(), \
+             tz_fixed: datetime({timezone: '+02:00'}), \
+             empty_map: date({}), \
+             null_map: date({year: NULL}), \
+             now_text: toString(datetime()), \
+             fixed: date('2026-10-30') \
+         })",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let LogicalPlan::LoadCsvMutation {
+        operation: BatchMutationOperation::CreateNode { properties, .. },
+        ..
+    } = clock_plan
+    else {
+        panic!("{clock_plan:?}");
+    };
+    assert!(
+        matches!(properties["now"], BatchMutationValue::Temporal { .. }),
+        "datetime() must stay dynamic for staging clock: {:?}",
+        properties["now"]
+    );
+    assert!(
+        matches!(properties["tz_fixed"], BatchMutationValue::Temporal { .. }),
+        "datetime({{timezone: ...}}) must stay dynamic for staging clock: {:?}",
+        properties["tz_fixed"]
+    );
+    assert!(
+        matches!(properties["empty_map"], BatchMutationValue::Temporal { .. }),
+        "date({{}}) must stay dynamic for staging clock: {:?}",
+        properties["empty_map"]
+    );
+    assert!(
+        matches!(properties["null_map"], BatchMutationValue::Temporal { .. }),
+        "date({{year: NULL}}) must stay dynamic for staging clock: {:?}",
+        properties["null_map"]
+    );
+    assert!(
+        matches!(properties["now_text"], BatchMutationValue::Converted { .. }),
+        "toString(datetime()) must stay dynamic for staging clock: {:?}",
+        properties["now_text"]
+    );
+    assert!(
+        matches!(properties["fixed"], BatchMutationValue::Static(_)),
+        "date('2026-10-30') should still fold statically: {:?}",
+        properties["fixed"]
+    );
+
+    // Relationship MERGE WHERE supports negative list indexes and reversed
+    // `temporal = endpoint.prop` equalities on the batch path.
+    let list_params = BTreeMap::from([(
+        "rows".to_string(),
+        Value::List(vec![Value::List(vec![
+            Value::String("2026-10-30".to_string()),
+            Value::String("2026-10-31".to_string()),
+        ])]),
+    )]);
+    let neg_idx_plan = plan_query(
+        "UNWIND $rows AS row \
+         MATCH (a:Event), (b:Event) \
+         WHERE a.day = date(row[0]) AND b.day = date(row[-1]) \
+         MERGE (a)-[r:NEG]->(b)",
+        &list_params,
+    )
+    .unwrap();
+    let LogicalPlan::UnwindMutation {
+        operation: BatchMutationOperation::MergeRelationship(neg_merge),
+        ..
+    } = neg_idx_plan
+    else {
+        panic!("expected batch MergeRelationship for negative index, got {neg_idx_plan:?}");
+    };
+    assert_eq!(
+        neg_merge.target_properties["day"],
+        BatchMutationValue::Temporal {
+            function: TemporalFunction::Construct(TemporalKind::Date),
+            arguments: vec![BatchMutationValue::RowIndex(-1)],
+        }
+    );
+
+    let rev_eq_plan = plan_query(
+        "UNWIND $rows AS row \
+         MATCH (a:Event), (b:Event) \
+         WHERE date(row.a) = a.day AND date(row.b) = b.day \
+         MERGE (a)-[r:REV]->(b)",
+        &parameters,
+    )
+    .unwrap();
+    let LogicalPlan::UnwindMutation {
+        operation: BatchMutationOperation::MergeRelationship(rev_merge),
+        ..
+    } = rev_eq_plan
+    else {
+        panic!("expected batch MergeRelationship for reversed equality, got {rev_eq_plan:?}");
+    };
+    assert_eq!(
+        rev_merge.source_properties["day"],
+        BatchMutationValue::Temporal {
+            function: TemporalFunction::Construct(TemporalKind::Date),
+            arguments: vec![row("a")],
+        }
+    );
+    assert_eq!(
+        rev_merge.target_properties["day"],
+        BatchMutationValue::Temporal {
+            function: TemporalFunction::Construct(TemporalKind::Date),
+            arguments: vec![row("b")],
+        }
+    );
+
+    // Spaced unary minus inside negative list index stays on the batch path.
+    let spaced_neg_plan = plan_query(
+        "UNWIND $rows AS row \
+         MATCH (a:Event), (b:Event) \
+         WHERE a.day = date(row[0]) AND b.day = date(row[- 1]) \
+         MERGE (a)-[r:NEG_SPACED]->(b)",
+        &list_params,
+    )
+    .unwrap();
+    let LogicalPlan::UnwindMutation {
+        operation: BatchMutationOperation::MergeRelationship(spaced_neg_merge),
+        ..
+    } = spaced_neg_plan
+    else {
+        panic!(
+            "expected batch MergeRelationship for spaced negative index, got {spaced_neg_plan:?}"
+        );
+    };
+    assert_eq!(
+        spaced_neg_merge.target_properties["day"],
+        BatchMutationValue::Temporal {
+            function: TemporalFunction::Construct(TemporalKind::Date),
+            arguments: vec![BatchMutationValue::RowIndex(-1)],
+        }
+    );
+
+    // Endpoint-to-endpoint equality must not be misbound as a row value.
+    let endpoint_eq_plan = plan_query(
+        "UNWIND $rows AS row \
+         MATCH (a:Event), (b:Event) \
+         WHERE a.day = b.day \
+         MERGE (a)-[r:SAME]->(b)",
+        &parameters,
+    )
+    .unwrap();
+    assert!(
+        !matches!(
+            endpoint_eq_plan,
+            LogicalPlan::UnwindMutation {
+                operation: BatchMutationOperation::MergeRelationship(_),
+                ..
+            }
+        ),
+        "endpoint-to-endpoint equality must not bind as batch MergeRelationship: {endpoint_eq_plan:?}"
+    );
+}

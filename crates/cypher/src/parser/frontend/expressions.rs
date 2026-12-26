@@ -1068,6 +1068,42 @@ pub(super) fn value_to_scalar(value: ValueExpression) -> Option<ScalarExpression
             }
             ScalarExpressionKind::Property { variable, property }
         }
+        ValueExpressionKind::BindingIndex { variable, index } => {
+            if variable.eq_ignore_ascii_case("CASE") {
+                return None;
+            }
+            ScalarExpressionKind::ListIndex {
+                list: Box::new(AstNode {
+                    kind: ScalarExpressionKind::Variable(variable),
+                    span,
+                }),
+                index: Box::new(AstNode::synthetic(ScalarExpressionKind::Value(
+                    AstNode::synthetic(ValueExpressionKind::Literal(Value::Int(index))),
+                ))),
+            }
+        }
+        ValueExpressionKind::Conversion { function, argument } => {
+            ScalarExpressionKind::Conversion {
+                function,
+                argument: Box::new(value_to_scalar(*argument)?),
+            }
+        }
+        ValueExpressionKind::Temporal {
+            function,
+            arguments,
+        } => ScalarExpressionKind::TemporalFunction {
+            function,
+            arguments: arguments
+                .into_iter()
+                .map(value_to_scalar)
+                .collect::<Option<Vec<_>>>()?,
+        },
+        ValueExpressionKind::Map(entries) => ScalarExpressionKind::MapLiteral(
+            entries
+                .into_iter()
+                .map(|(key, value)| Some((key, value_to_scalar(value)?)))
+                .collect::<Option<Vec<_>>>()?,
+        ),
         ValueExpressionKind::List(values) if values.iter().any(|v| v.kind.reads_row_binding()) => {
             ScalarExpressionKind::List(
                 values
@@ -1293,7 +1329,9 @@ fn normalize_case(kind: &ScalarExpressionKind, input: &str) -> Option<ScalarExpr
 fn value_height(value: &ValueExpression) -> usize {
     match &value.kind {
         ValueExpressionKind::List(v) => 1 + v.iter().map(value_height).max().unwrap_or(0),
-        ValueExpressionKind::Timestamp(v) => 1 + value_height(v),
+        ValueExpressionKind::Timestamp(v) | ValueExpressionKind::Conversion { argument: v, .. } => {
+            1 + value_height(v)
+        }
         ValueExpressionKind::Temporal { arguments, .. } => {
             1 + arguments.iter().map(value_height).max().unwrap_or(0)
         }

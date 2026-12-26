@@ -30,21 +30,24 @@ impl Transformer<'_> {
             let index = self.tree.required(node, rule_id!("v_number"));
             ValueExpressionKind::BindingIndex {
                 variable,
-                index: self.text(index).parse().map_err(|_| {
-                    let span = self.tree.span(index, self.tokens);
-                    if let Some((whole, _)) = self.text(index).split_once('.') {
-                        if whole.parse::<i64>().is_ok() {
-                            self.error_at(span.start + whole.len() + 1, "expected ']'")
-                        } else {
-                            self.error_at(span.start + whole.len(), "invalid integer")
-                        }
-                    } else {
-                        self.error_at(span.end, "invalid integer")
-                    }
-                })?,
+                index: self.parse_binding_index(index)?,
             }
         };
         Ok(self.source(node, kind))
+    }
+    pub(super) fn parse_binding_index(&self, index: NodeId) -> Result<i64> {
+        self.text(index).parse().map_err(|_| {
+            let span = self.tree.span(index, self.tokens);
+            if let Some((whole, _)) = self.text(index).split_once('.') {
+                if whole.parse::<i64>().is_ok() {
+                    self.error_at(span.start + whole.len() + 1, "expected ']'")
+                } else {
+                    self.error_at(span.start + whole.len(), "invalid integer")
+                }
+            } else {
+                self.error_at(span.end, "invalid integer")
+            }
+        })
     }
     pub(super) fn text(&self, node: NodeId) -> &str {
         let span = self.tree.span(node, self.tokens);

@@ -186,6 +186,7 @@ pub(super) fn bind(
 }
 
 fn validate_filter_scope(predicate: &PropertyPredicate, scope: &BTreeSet<&str>) -> Result<()> {
+    use hawdb_cypher::ScalarExpressionKind as S;
     let variable = match predicate {
         PropertyPredicate::And(predicates) => {
             for predicate in predicates {
@@ -194,14 +195,17 @@ fn validate_filter_scope(predicate: &PropertyPredicate, scope: &BTreeSet<&str>) 
             return Ok(());
         }
         PropertyPredicate::Eq { variable, .. } => variable,
-        PropertyPredicate::ExpressionEq { expression, .. } => {
-            let hawdb_cypher::ScalarExpressionKind::Property { variable, .. } = &expression.kind
-            else {
-                return Err(unsupported(
-                    "relationship MERGE requires endpoint property equality",
-                ));
-            };
-            variable
+        PropertyPredicate::ExpressionEq { expression, value } => {
+            match (&expression.kind, &value.kind) {
+                (S::Property { variable, .. }, _) if scope.contains(variable.as_str()) => variable,
+                (_, S::Property { variable, .. }) if scope.contains(variable.as_str()) => variable,
+                (S::Property { variable, .. }, _) | (_, S::Property { variable, .. }) => variable,
+                _ => {
+                    return Err(unsupported(
+                        "relationship MERGE requires endpoint property equality",
+                    ));
+                }
+            }
         }
         _ => {
             return Err(unsupported(
@@ -248,25 +252,29 @@ fn bind_filter(
             value,
         } => (variable, property, value.clone()),
         PropertyPredicate::ExpressionEq { expression, value } => {
-            let S::Property { variable, property } = &expression.kind else {
-                return Err(unsupported(
-                    "relationship MERGE requires endpoint property equality",
-                ));
-            };
-            let value = match &value.kind {
-                S::Variable(variable) => ValueExpressionKind::Binding(variable.clone()),
-                S::Property { variable, property } => ValueExpressionKind::BindingProperty {
-                    variable: variable.clone(),
-                    property: property.clone(),
-                },
-                S::Value(value) => value.kind.clone(),
+            let (variable, property, rhs) = match (&expression.kind, &value.kind) {
+                (S::Property { variable, property }, _)
+                    if variable == source || variable == target =>
+                {
+                    (variable, property, value)
+                }
+                (_, S::Property { variable, property })
+                    if variable == source || variable == target =>
+                {
+                    (variable, property, expression)
+                }
+                (S::Property { variable, property }, _) => (variable, property, value),
+                (_, S::Property { variable, property }) => (variable, property, expression),
                 _ => {
                     return Err(unsupported(
                         "relationship MERGE requires endpoint property equality",
-                    ))
+                    ));
                 }
             };
-            (variable, property, AstNode::synthetic(value))
+            let value = scalar_to_value_expression(rhs).ok_or_else(|| {
+                unsupported("relationship MERGE requires endpoint property equality")
+            })?;
+            (variable, property, value)
         }
         _ => {
             return Err(unsupported(
@@ -312,15 +320,86 @@ fn bind_relationship_properties(
         .collect()
 }
 
+fn scalar_to_value_expression(scalar: &hawdb_cypher::ScalarExpression) -> Option<ValueExpression> {
+    use hawdb_cypher::ScalarExpressionKind as S;
+    let kind = match &scalar.kind {
+        S::Variable(variable) => ValueExpressionKind::Binding(variable.clone()),
+        S::Property { variable, property } => ValueExpressionKind::BindingProperty {
+            variable: variable.clone(),
+            property: property.clone(),
+        },
+        S::ListIndex { list, index } => {
+            let S::Variable(variable) = &list.kind else {
+                return None;
+            };
+            let index = match &index.kind {
+                S::Value(ValueExpression {
+                    kind: ValueExpressionKind::Literal(Value::Int(index)),
+                    ..
+                }) => *index,
+                S::Binary {
+                    left,
+                    op: hawdb_cypher::ScalarBinaryOp::Multiply,
+                    right,
+                } => match (&left.kind, &right.kind) {
+                    (
+                        S::Value(ValueExpression {
+                            kind: ValueExpressionKind::Literal(Value::Int(-1)),
+                            ..
+                        }),
+                        S::Value(ValueExpression {
+                            kind: ValueExpressionKind::Literal(Value::Int(value)),
+                            ..
+                        }),
+                    ) => value.checked_neg()?,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            ValueExpressionKind::BindingIndex {
+                variable: variable.clone(),
+                index,
+            }
+        }
+        S::Conversion { function, argument } => ValueExpressionKind::Conversion {
+            function: *function,
+            argument: Box::new(scalar_to_value_expression(argument)?),
+        },
+        S::TemporalFunction {
+            function,
+            arguments,
+        } => ValueExpressionKind::Temporal {
+            function: *function,
+            arguments: arguments
+                .iter()
+                .map(scalar_to_value_expression)
+                .collect::<Option<Vec<_>>>()?,
+        },
+        S::MapLiteral(entries) => {
+            let mut map = BTreeMap::new();
+            for (key, value) in entries {
+                if map
+                    .insert(key.clone(), scalar_to_value_expression(value)?)
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+            ValueExpressionKind::Map(map)
+        }
+        S::Value(value) => value.kind.clone(),
+        _ => return None,
+    };
+    Some(AstNode {
+        kind,
+        span: scalar.span,
+    })
+}
+
 fn bind_relationship_value(
     value: &ValueExpression,
     row_variable: &str,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<BatchMutationValue> {
-    match &value.kind {
-        ValueExpressionKind::Binding(variable) if variable == row_variable => {
-            Ok(BatchMutationValue::Row)
-        }
-        _ => bind_batch_value(value, row_variable, parameters),
-    }
+    bind_batch_value(value, row_variable, parameters, true)
 }

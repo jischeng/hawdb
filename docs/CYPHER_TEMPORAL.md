@@ -241,6 +241,5 @@ duration parameters. See the SQL timestamp section of
 * `datetime.transaction()/statement()/realtime()`, `*.truncate` with an
   override map, and the `P2012-02-02T14:37:21` duration form are not supported.
 * Mixed-kind comparisons are `false`, not `NULL` (duration ordering is `NULL`).
-* `epochMillis`/`epochSeconds` exist only on zoned datetimes; UNWIND mutations
-  store temporal values from parameters (`row.created`), not `datetime(row.x)`.
+* `epochMillis`/`epochSeconds` exist only on zoned datetimes.
 * `RETURN` items still cannot be bare comparisons (`RETURN a < b`); use `CASE`.

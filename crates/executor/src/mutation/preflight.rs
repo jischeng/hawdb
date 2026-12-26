@@ -514,6 +514,7 @@ fn resolve_unwind_rows(
             limits.max_operations
         )));
     }
+    let statement_clock = hawdb_core::temporal::statement_now();
     let mut input_payload_bytes = 0usize;
     for (index, row) in rows.iter().enumerate() {
         if index.is_multiple_of(DEFAULT_EXECUTION_BATCH_ROWS) {
@@ -526,9 +527,13 @@ fn resolve_unwind_rows(
                 limits.max_result_payload_bytes
             )));
         }
-        if let Some(mutation) =
-            resolve_row_mutation(operation, variable, row, NullProperties::Keep)?
-        {
+        if let Some(mutation) = resolve_row_mutation(
+            operation,
+            variable,
+            row,
+            NullProperties::Keep,
+            statement_clock,
+        )? {
             push(mutation)?;
         }
     }
@@ -550,6 +555,7 @@ pub fn materialize_load_csv_mutations<R: std::io::Read>(
     ledger: &QueryMemoryLedger,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<StagedMutations> {
+    let statement_clock = hawdb_core::temporal::statement_now();
     let mut input_payload_bytes = 0usize;
     let mut row_count = 0usize;
     let mut staged = StagedMutations::charged(ledger)?;
@@ -573,9 +579,13 @@ pub fn materialize_load_csv_mutations<R: std::io::Read>(
                 limits.max_result_payload_bytes
             )));
         }
-        if let Some(mutation) =
-            resolve_row_mutation(operation, variable, &row, NullProperties::Omit)?
-        {
+        if let Some(mutation) = resolve_row_mutation(
+            operation,
+            variable,
+            &row,
+            NullProperties::Omit,
+            statement_clock,
+        )? {
             staged.push(mutation)?;
         }
     }
@@ -599,14 +609,16 @@ fn resolve_row_mutation(
     variable: &str,
     row: &Value,
     nulls: NullProperties,
+    statement_clock: hawdb_core::temporal::OffsetDateTime,
 ) -> Result<Option<GraphMutation>> {
-    let properties = |properties| resolve_row_properties(properties, variable, row);
+    let properties =
+        |properties| resolve_row_properties(properties, variable, row, statement_clock);
     // Created records omit a property whose row key is absent, so a declared
     // property DEFAULT applies to it; a row value that is explicitly NULL is
     // kept (UNWIND) or omitted with every other NULL (LOAD CSV, openCypher).
     let created = |values| {
         let mut values: BTreeMap<String, Value> =
-            resolve_created_row_properties(values, variable, row)?;
+            resolve_created_row_properties(values, variable, row, statement_clock)?;
         if nulls == NullProperties::Omit {
             values.retain(|_, value| *value != Value::Null);
         }
@@ -728,10 +740,16 @@ fn resolve_row_properties(
     properties: &BTreeMap<String, BatchMutationValue>,
     variable: &str,
     row: &Value,
+    statement_clock: hawdb_core::temporal::OffsetDateTime,
 ) -> Result<BTreeMap<String, Value>> {
     properties
         .iter()
-        .map(|(property, value)| Ok((property.clone(), resolve_row_value(value, variable, row)?)))
+        .map(|(property, value)| {
+            Ok((
+                property.clone(),
+                resolve_row_value(value, variable, row, statement_clock)?,
+            ))
+        })
         .collect()
 }
 
@@ -741,6 +759,7 @@ fn resolve_created_row_properties(
     properties: &BTreeMap<String, BatchMutationValue>,
     variable: &str,
     row: &Value,
+    statement_clock: hawdb_core::temporal::OffsetDateTime,
 ) -> Result<BTreeMap<String, Value>> {
     let mut resolved = BTreeMap::new();
     for (property, value) in properties {
@@ -749,12 +768,20 @@ fn resolve_created_row_properties(
         {
             continue;
         }
-        resolved.insert(property.clone(), resolve_row_value(value, variable, row)?);
+        resolved.insert(
+            property.clone(),
+            resolve_row_value(value, variable, row, statement_clock)?,
+        );
     }
     Ok(resolved)
 }
 
-fn resolve_row_value(value: &BatchMutationValue, variable: &str, row: &Value) -> Result<Value> {
+fn resolve_row_value(
+    value: &BatchMutationValue,
+    variable: &str,
+    row: &Value,
+    statement_clock: hawdb_core::temporal::OffsetDateTime,
+) -> Result<Value> {
     match value {
         BatchMutationValue::Static(value) => Ok(value.clone()),
         BatchMutationValue::Row => Ok(row.clone()),
@@ -785,7 +812,45 @@ fn resolve_row_value(value: &BatchMutationValue, variable: &str, row: &Value) ->
                 .unwrap_or(Value::Null))
         }
         BatchMutationValue::Converted { function, input } => {
-            function.apply_unaccounted(&resolve_row_value(input, variable, row)?)
+            function.apply_unaccounted(&resolve_row_value(input, variable, row, statement_clock)?)
+        }
+        BatchMutationValue::Temporal {
+            function,
+            arguments,
+        } => {
+            let (min, max) = function.arity();
+            if !(min..=max).contains(&arguments.len()) {
+                let expected = if min == max {
+                    min.to_string()
+                } else {
+                    format!("{min} or {max}")
+                };
+                return Err(HawDBError::Execution(format!(
+                    "{}() expects {expected} argument(s), got {}",
+                    function.function_name(),
+                    arguments.len()
+                )));
+            }
+            let mut values = Vec::with_capacity(arguments.len());
+            for argument in arguments {
+                let value = resolve_row_value(argument, variable, row, statement_clock)?;
+                if value == Value::Null {
+                    return Ok(Value::Null);
+                }
+                values.push(value);
+            }
+            hawdb_core::temporal::evaluate(*function, &values, statement_clock)
+                .map_err(HawDBError::from_execution_error)
+        }
+        BatchMutationValue::Map(entries) => {
+            let mut resolved = BTreeMap::new();
+            for (key, entry) in entries {
+                resolved.insert(
+                    key.clone(),
+                    resolve_row_value(entry, variable, row, statement_clock)?,
+                );
+            }
+            Ok(Value::Map(resolved))
         }
     }
 }

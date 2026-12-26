@@ -44,15 +44,27 @@ pub(super) fn needs_row_evaluation(
         SetValueExpression::Value(value) => value.kind.reads_row_binding(),
         SetValueExpression::Expression(_) | SetValueExpression::Property { .. } => true,
         SetValueExpression::CoalesceProperty {
-            variable, property, ..
-        }
-        | SetValueExpression::DecrementFloorZero { variable, property }
-        | SetValueExpression::PreserveNewerExisting {
-            variable, property, ..
+            variable,
+            property,
+            default,
+        } => other(variable, property) || default.kind.reads_row_binding(),
+        SetValueExpression::DecrementFloorZero { variable, property } => other(variable, property),
+        SetValueExpression::PreserveNewerExisting {
+            variable,
+            property,
+            incoming,
+            preserve,
         }
         | SetValueExpression::PreserveOlderExisting {
-            variable, property, ..
-        } => other(variable, property),
+            variable,
+            property,
+            incoming,
+            preserve,
+        } => {
+            other(variable, property)
+                || incoming.kind.reads_row_binding()
+                || preserve.kind.reads_row_binding()
+        }
         SetValueExpression::PropertyAdd {
             variable,
             property,
@@ -66,6 +78,7 @@ pub(super) fn needs_row_evaluation(
         } => {
             // The fixed form only supports a zero default.
             other(variable, property)
+                || default.kind.reads_row_binding()
                 || bind_value(default, parameters).is_ok_and(|default| default != Value::Int(0))
                 || non_integer(value)
         }

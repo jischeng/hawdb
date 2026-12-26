@@ -81,11 +81,13 @@ The reader implements RFC 4180 with these rules:
     relationship between every matched `(a, b)` pair per record.
 
   Property values in these patterns and in `ON CREATE SET` may be literals,
-  parameters, `row.key`, `line[i]` (negative indexes count from the end) or a
-  conversion function of one of these. A temporal constructor over a row field
-  (`date(row.day)`) is not yet accepted here and fails with a semantic error;
-  temporal constructors over literals and parameters are. `UNWIND $rows AS r` feeds the same
-  per-row mutations, so the matched-relationship form is also available there.
+  parameters, `row.key`, `line[i]` (negative indexes count from the end), a
+  conversion function or a temporal function over these (including map
+  arguments such as `date({year: toInteger(row.y), month: 1, day: 1})`).
+  Row-dependent temporal functions are evaluated per record during staging
+  under the statement clock, with the same `NULL` and error rules as the read
+  path. `UNWIND $rows AS r` feeds the same per-row mutations, so the
+  matched-relationship form is also available there.
 
 Per-record write semantics follow openCypher: `CREATE` omits `NULL`
 properties, `MERGE` with a `NULL` match property fails the statement, and a
@@ -296,8 +298,7 @@ and variable without opening the file.
 - `LOAD CSV` must be the first clause; it cannot follow `MATCH`/`WITH`.
 - Write pipelines support only the forms listed above; there is no `WITH`
   filtering, `SET`, `DELETE`, relationship `MERGE` or `FOREACH` after
-  `LOAD CSV` yet, and write property values cannot yet apply a temporal
-  constructor to a row field.
+  `LOAD CSV` yet.
 - `linenumber()` and `file()` are not implemented.
 - Compressed (`.gz`, `.zip`) sources are not decompressed.
 - Strict RFC 4180 quoting: Neo4j's legacy `\"` escape inside quoted fields

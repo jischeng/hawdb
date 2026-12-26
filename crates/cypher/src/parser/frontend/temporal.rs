@@ -87,6 +87,7 @@ impl Transformer<'_> {
         for child in self.tree.children(node).iter().copied() {
             match self.tree.node(child).name {
                 Some("v_value") => arguments.push(self.value(child, depth + 1)?),
+                Some("v_property_value") => arguments.push(self.property_value(child, depth + 1)?),
                 Some("v_map") => arguments.push(self.value_map(child, depth + 1)?),
                 _ => {}
             }
@@ -133,10 +134,10 @@ impl Transformer<'_> {
                     &format!("duplicate map key '{key}'"),
                 ));
             }
-            let value = if self.tree.rule_id(pair[1]) == rule_id!("v_map") {
-                self.value_map(pair[1], depth + 1)?
-            } else {
-                self.value(pair[1], depth + 1)?
+            let value = match self.tree.node(pair[1]).name {
+                Some("v_map") => self.value_map(pair[1], depth + 1)?,
+                Some("v_property_value") => self.property_value(pair[1], depth + 1)?,
+                _ => self.value(pair[1], depth + 1)?,
             };
             entries.insert(key, value);
         }
@@ -325,6 +326,9 @@ impl Transformer<'_> {
         for child in self.tree.children(node).iter().copied() {
             match self.tree.node(child).name {
                 Some("v_value") => arguments.push(self.captured_value_scalar(child, depth + 1)?),
+                Some("v_property_value") => {
+                    arguments.push(self.captured_property_value_scalar(child, depth + 1)?)
+                }
                 Some("v_map") => arguments.push(self.captured_map_scalar(child, depth + 1)?),
                 _ => {}
             }
@@ -353,14 +357,72 @@ impl Transformer<'_> {
                     &format!("duplicate map key '{key}'"),
                 ));
             }
-            let value = if self.tree.rule_id(pair[1]) == rule_id!("v_map") {
-                self.captured_map_scalar(pair[1], depth + 1)?
-            } else {
-                self.captured_value_scalar(pair[1], depth + 1)?
+            let value = match self.tree.node(pair[1]).name {
+                Some("v_map") => self.captured_map_scalar(pair[1], depth + 1)?,
+                Some("v_property_value") => {
+                    self.captured_property_value_scalar(pair[1], depth + 1)?
+                }
+                _ => self.captured_value_scalar(pair[1], depth + 1)?,
             };
             entries.push((key.into_owned(), value));
         }
         Ok(self.source(node, ScalarExpressionKind::MapLiteral(entries)))
+    }
+    fn captured_property_value_scalar(
+        &mut self,
+        node: NodeId,
+        depth: usize,
+    ) -> Result<ScalarExpression> {
+        self.expression_budget(node, depth + 1)?;
+        let variable_node = self.tree.required(node, rule_id!("v_identifier"));
+        let raw_variable = self.text(variable_node);
+        let variable = self.ident(variable_node).into_owned();
+        if let Some(contents) = self.tree.child(node, rule_id!("v_conversion_contents")) {
+            let function = hawdb_core::ConversionFunction::from_function_name(&variable)
+                .expect("matched conversion name");
+            let child = self.tree.children(contents)[0];
+            let argument = if self.tree.rule_id(child) == rule_id!("v_property_value") {
+                self.captured_property_value_scalar(child, depth + 1)?
+            } else {
+                self.captured_value_scalar(child, depth + 1)?
+            };
+            return Ok(self.source(
+                node,
+                ScalarExpressionKind::Conversion {
+                    function,
+                    argument: Box::new(argument),
+                },
+            ));
+        }
+        if raw_variable.eq_ignore_ascii_case("CASE") {
+            return Err(self.error(node, "expected CASE expression"));
+        }
+        let literal = if raw_variable.eq_ignore_ascii_case("true") {
+            Some(Value::Bool(true))
+        } else if raw_variable.eq_ignore_ascii_case("false") {
+            Some(Value::Bool(false))
+        } else if raw_variable.eq_ignore_ascii_case("null") {
+            Some(Value::Null)
+        } else {
+            None
+        };
+        let list = if let Some(literal) = literal {
+            let value = self.source(variable_node, ValueExpressionKind::Literal(literal));
+            self.source(variable_node, ScalarExpressionKind::Value(value))
+        } else {
+            self.source(variable_node, ScalarExpressionKind::Variable(variable))
+        };
+        let index_node = self.tree.required(node, rule_id!("v_number"));
+        let index = self.parse_binding_index(index_node)?;
+        let index_value = self.source(index_node, ValueExpressionKind::Literal(Value::Int(index)));
+        let index_scalar = self.source(index_node, ScalarExpressionKind::Value(index_value));
+        Ok(self.source(
+            node,
+            ScalarExpressionKind::ListIndex {
+                list: Box::new(list),
+                index: Box::new(index_scalar),
+            },
+        ))
     }
     fn captured_null(
         &mut self,
