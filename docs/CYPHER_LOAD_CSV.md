@@ -237,38 +237,40 @@ Execution checks cancellation and deadlines between record batches.
 ### Relationship loads
 
 For the `MATCH ... CREATE (a)-[:TYPE]->(b)` form, from `LOAD CSV` or
-`UNWIND`, endpoints are resolved for the whole statement before the database
-write guard is taken. Each distinct endpoint pattern (label plus the set of
-property names, e.g. `:Person {id}`) is resolved once: through a declared
-property index on its first property when the store is resident, otherwise by
-one label scan that decodes only the pattern's properties. Only the property
-values that the records actually use are kept, mapped to node ids, and that
-map is charged to the query memory ledger. The scan checks cancellation and
-deadlines as it goes. Each record then commits with internal-id endpoints,
-which storage resolves by point lookups, rechecking the label and every
-property equality on each candidate; the write guard is held for
-work proportional to the matched ids (one point lookup each) rather than
-O(records x label size).
+`UNWIND`, and for `UNWIND ... MERGE (a)-[:TYPE]->(b)`, endpoints are resolved
+for the whole statement before the database write guard is taken. Each distinct
+endpoint pattern (optional label plus the sorted set of property names, e.g.
+`:Person {id}`, `:Person`, `{id}`, or unlabelled/property-free) is resolved
+once: through a declared scalar property index on any property in the pattern
+when the endpoint is labelled and the store is resident, otherwise by one
+projected scan (single-label or all-labels for unlabelled endpoints) that
+decodes only the pattern's properties. Only the property values that the
+records actually use are kept, mapped to node ids, and that map is charged to
+the query memory ledger. The scan checks cancellation and deadlines as it goes.
+Each record then commits with internal-id endpoints, which storage resolves by
+point lookups, rechecking the label and every property equality on each
+candidate; the write guard is held for work proportional to the matched ids
+(one point lookup each) rather than O(records x label size).
 
 Each record's endpoint filters carry a copy of the ids its key matched, so a
-key that matches many nodes is copied once per record. Before any copy is
-made, the matched counts are checked record by record against
-`mutation_limits.max_affected_rows` and `max_operations`, as the commit would
-check them: a fan-out the commit would refuse (for example
+key that matches many nodes is copied once per record. Before any row is
+rewritten or any copy is made, the matched counts are checked record by record
+against `mutation_limits.max_affected_rows` and `max_operations`, as the commit
+would check them: a fan-out the commit would refuse (for example
 `MATCH (p:Person {country: row.c}), (c:Country {code: row.c})` with tens of
 thousands of people per country on many records) fails with the same
 `mutation would exceed max_mutation_affected_rows` `Execution` error before the
-copies are allocated. A record whose endpoint matches nothing copies no ids for
-either side. The copies are charged to the query memory ledger for `LOAD CSV`
-and `UNWIND` alike, so a batch whose copies do not fit fails with
-`ResourceBudgetExceeded` before anything is written.
+copies are allocated. A record whose endpoint matches nothing skips copying peer
+ids whenever earlier records leave enough affected-row headroom to prove the
+peer cannot trip the limit at commit. The copies are charged to the query memory
+ledger for `LOAD CSV` and `UNWIND` alike, so a batch whose copies do not fit
+fails with `ResourceBudgetExceeded` before anything is written.
 
-Endpoints that cannot be keyed this way keep the per-record label scan under
-the write guard: a filter that is not made only of property equalities, an
-endpoint without properties (bounded by the affected-row limit), and an
-unlabelled endpoint such as `MATCH (a {id: row.src}), ...`. The last scans every
-node for every record, O(records x all nodes); give such endpoints a label for
-bulk loads.
+An unlabelled endpoint such as `MATCH (a {id: row.src}), ...` still scans every
+node once per distinct unlabelled pattern because label-scoped indexes do not
+cover it; give such endpoints a label when an index can be used. Endpoints
+whose filters contain predicates beyond property equalities keep the per-record
+scan under the write guard.
 
 Results are unchanged: duplicate matching nodes still produce every
 `(a, b)` pair, an endpoint that matches nothing still creates nothing, and in

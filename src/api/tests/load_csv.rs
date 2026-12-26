@@ -809,9 +809,9 @@ fn unwind_relationship_create_and_merge_resolve_endpoints_on_every_path() {
             )]),
         )
         .unwrap();
-        // CREATE goes through the statement-level CREATE resolver and MERGE
-        // through the relationship MERGE resolver; either one missing would
-        // fall back to a label scan per row and endpoint under the guard.
+        // Both CREATE and MERGE go through the unified endpoint resolver;
+        // missing either would fall back to a label scan per row and endpoint
+        // under the guard.
         let scans = hawdb_storage::store::matched_node_label_scans_for_test();
         if explicit {
             let mut transaction = db.begin_transaction().unwrap();
@@ -836,6 +836,144 @@ fn unwind_relationship_create_and_merge_resolve_endpoints_on_every_path() {
                     &format!("MATCH (:Person)-[r:{rel}]->(:Person) RETURN count(r) AS c")
                 ),
                 PEOPLE,
+                "explicit={explicit} {rel}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn unlabelled_and_property_free_relationship_batches_resolve_before_the_write_guard() {
+    let dir = ImportDir::new("unlabelled-endpoints");
+    let edges_csv = dir.write("edges.csv", "src,dst\n1,2\n2,3\n3,99\n,2\n");
+    let unwind_rows = BTreeMap::from([(
+        "rows".to_string(),
+        Value::List(vec![
+            Value::Map(BTreeMap::from([
+                ("src".to_string(), Value::Int(1)),
+                ("dst".to_string(), Value::Int(2)),
+            ])),
+            Value::Map(BTreeMap::from([
+                ("src".to_string(), Value::Int(2)),
+                ("dst".to_string(), Value::Int(3)),
+            ])),
+            Value::Map(BTreeMap::from([
+                ("src".to_string(), Value::Int(3)),
+                ("dst".to_string(), Value::Int(99)),
+            ])),
+            Value::Map(BTreeMap::from([
+                ("src".to_string(), Value::Null),
+                ("dst".to_string(), Value::Int(2)),
+            ])),
+        ]),
+    )]);
+
+    for explicit in [false, true] {
+        let mut db = dir.database();
+        let seed_queries = [
+            "CREATE (:Person {id: 1})",
+            "CREATE (:Person {id: 2})",
+            "CREATE (:Other {id: 2})",
+            "CREATE (:Person {id: 3})",
+            "CREATE (:Hub)",
+        ];
+        let load_unlabelled = "LOAD CSV WITH HEADERS FROM $f AS row \
+            MATCH (a {id: toInteger(row.src)}), (b:Person {id: toInteger(row.dst)}) \
+            CREATE (a)-[:UNLABELLED_CSV]->(b)";
+        let load_prop_free = "LOAD CSV WITH HEADERS FROM $f AS row \
+            MATCH (h:Hub), (b:Person {id: toInteger(row.dst)}) \
+            CREATE (h)-[:HUB_CSV]->(b)";
+        let unwind_create_unlabelled = "UNWIND $rows AS r \
+            MATCH (a {id: r.src}), (b:Person {id: r.dst}) \
+            CREATE (a)-[:UNLABELLED_CREATE]->(b)";
+        let unwind_merge_unlabelled = "UNWIND $rows AS r \
+            MATCH (a {id: r.src}), (b:Person {id: r.dst}) \
+            MERGE (a)-[:UNLABELLED_MERGE]->(b)";
+        let unwind_create_prop_free = "UNWIND $rows AS r \
+            MATCH (h:Hub), (b:Person {id: r.dst}) \
+            CREATE (h)-[:HUB_CREATE]->(b)";
+        let unwind_merge_prop_free = "UNWIND $rows AS r \
+            MATCH (h:Hub), (b:Person {id: r.dst}) \
+            MERGE (h)-[:HUB_MERGE]->(b)";
+
+        if explicit {
+            let mut tx = db.begin_transaction().unwrap();
+            // Pending nodes created earlier in the same transaction.
+            for seed in seed_queries {
+                tx.query(seed).unwrap();
+            }
+            let scans = hawdb_storage::store::matched_node_label_scans_for_test();
+            tx.query_with_params(load_unlabelled, &file(&edges_csv))
+                .unwrap();
+            tx.query_with_params(load_prop_free, &file(&edges_csv))
+                .unwrap();
+            tx.query_with_params(unwind_create_unlabelled, &unwind_rows)
+                .unwrap();
+            tx.query_with_params(unwind_merge_unlabelled, &unwind_rows)
+                .unwrap();
+            tx.query_with_params(unwind_merge_unlabelled, &unwind_rows)
+                .unwrap();
+            tx.query_with_params(unwind_create_prop_free, &unwind_rows)
+                .unwrap();
+            tx.query_with_params(unwind_merge_prop_free, &unwind_rows)
+                .unwrap();
+            tx.query_with_params(unwind_merge_prop_free, &unwind_rows)
+                .unwrap();
+            assert_eq!(
+                hawdb_storage::store::matched_node_label_scans_for_test(),
+                scans,
+                "explicit={explicit}"
+            );
+            tx.commit().unwrap();
+        } else {
+            for seed in seed_queries {
+                db.query(seed).unwrap();
+            }
+            let scans = hawdb_storage::store::matched_node_label_scans_for_test();
+            db.query_with_params(load_unlabelled, &file(&edges_csv))
+                .unwrap();
+            db.query_with_params(load_prop_free, &file(&edges_csv))
+                .unwrap();
+            db.query_with_params(unwind_create_unlabelled, &unwind_rows)
+                .unwrap();
+            db.query_with_params(unwind_merge_unlabelled, &unwind_rows)
+                .unwrap();
+            db.query_with_params(unwind_merge_unlabelled, &unwind_rows)
+                .unwrap();
+            db.query_with_params(unwind_create_prop_free, &unwind_rows)
+                .unwrap();
+            db.query_with_params(unwind_merge_prop_free, &unwind_rows)
+                .unwrap();
+            db.query_with_params(unwind_merge_prop_free, &unwind_rows)
+                .unwrap();
+            assert_eq!(
+                hawdb_storage::store::matched_node_label_scans_for_test(),
+                scans,
+                "explicit={explicit}"
+            );
+        }
+
+        // Row (1,2) matches 1 source; (2,3) matches 2 unlabelled sources (Person+Other);
+        // (3,99) misses target; (NULL,2) matches nothing => 3 edges total.
+        for rel in ["UNLABELLED_CSV", "UNLABELLED_CREATE", "UNLABELLED_MERGE"] {
+            assert_eq!(
+                count(
+                    &mut db,
+                    &format!("MATCH ()-[r:{rel}]->() RETURN count(r) AS c")
+                ),
+                3,
+                "explicit={explicit} {rel}"
+            );
+        }
+        // Hub x {dst=2, dst=3, dst=99(miss), dst=2} => CREATE creates 3 edges, MERGE creates 2 unique edges.
+        for (rel, expected) in [("HUB_CSV", 3), ("HUB_CREATE", 3), ("HUB_MERGE", 2)] {
+            assert_eq!(
+                count(
+                    &mut db,
+                    &format!("MATCH ()-[r:{rel}]->() RETURN count(r) AS c")
+                ),
+                expected,
                 "explicit={explicit} {rel}"
             );
         }
@@ -1074,4 +1212,243 @@ fn mutation_target_index_seeks(db: &Database) -> u64 {
         .unwrap()
         .graph_index_reads
         .mutation_target_index_seeks
+}
+
+#[test]
+fn out_of_core_relationship_batches_resolve_and_match_materialized() {
+    use crate::store::StorageResidencyMode;
+
+    let dir = ImportDir::new("out-of-core-endpoints");
+    let edges_csv = dir.write("edges.csv", "src,dst\n1,2\n2,3\n3,99\n,2\n");
+    let unwind_rows = BTreeMap::from([(
+        "rows".to_string(),
+        Value::List(vec![
+            Value::Map(BTreeMap::from([
+                ("src".to_string(), Value::Int(1)),
+                ("dst".to_string(), Value::Int(2)),
+            ])),
+            Value::Map(BTreeMap::from([
+                ("src".to_string(), Value::Int(2)),
+                ("dst".to_string(), Value::Int(3)),
+            ])),
+            Value::Map(BTreeMap::from([
+                ("src".to_string(), Value::Int(3)),
+                ("dst".to_string(), Value::Int(4)),
+            ])),
+            Value::Map(BTreeMap::from([
+                ("src".to_string(), Value::Null),
+                ("dst".to_string(), Value::Int(2)),
+            ])),
+        ]),
+    )]);
+
+    for indexed in [false, true] {
+        for explicit in [false, true] {
+            let db_path = dir
+                .base
+                .join(format!("ooc-indexed-{indexed}-explicit-{explicit}"));
+            {
+                let mut seed = Database::open(&db_path).unwrap();
+                if indexed {
+                    seed.query("CREATE INDEX ON :Person(id)").unwrap();
+                }
+                for query in [
+                    "CREATE (:Person {id: 1})",
+                    "CREATE (:Person {id: 2})",
+                    "CREATE (:Other {id: 2})",
+                    "CREATE (:Person {id: 3})",
+                    "CREATE (:Hub)",
+                ] {
+                    seed.query(query).unwrap();
+                }
+                seed.checkpoint().unwrap();
+            }
+
+            let config = DatabaseConfig {
+                csv_import_root: Some(dir.root.clone()),
+                storage_residency_mode: StorageResidencyMode::OutOfCore,
+                automatic_checkpoint_max_age: std::time::Duration::from_secs(3600),
+                ..DatabaseConfig::default()
+            };
+            let mut db = Database::open_with_config(&db_path, config).unwrap();
+            assert!(
+                db.storage_residency_report().unwrap().out_of_core,
+                "indexed={indexed} explicit={explicit}: expected out-of-core residency"
+            );
+            let csv_create = "LOAD CSV WITH HEADERS FROM $f AS row \
+                MATCH (a:Person {id: toInteger(row.src)}), (b:Person {id: toInteger(row.dst)}) \
+                CREATE (a)-[:CSV_KNOWS]->(b)";
+            let unwind_create = "UNWIND $rows AS r \
+                MATCH (a:Person {id: r.src}), (b:Person {id: r.dst}) \
+                CREATE (a)-[:UNWIND_CREATE]->(b)";
+            let unwind_merge = "UNWIND $rows AS r \
+                MATCH (a:Person {id: r.src}), (b:Person {id: r.dst}) \
+                MERGE (a)-[:UNWIND_MERGE]->(b)";
+            let unwind_unlabelled_merge = "UNWIND $rows AS r \
+                MATCH (a {id: r.src}), (b:Hub) \
+                MERGE (a)-[:UNLABELLED_HUB]->(b)";
+
+            if explicit {
+                let mut tx = db.begin_transaction().unwrap();
+                // Node 4 is staged in the transaction overlay while nodes 1..3 live out of core.
+                tx.query("CREATE (:Person {id: 4})").unwrap();
+                tx.query_with_params(csv_create, &file(&edges_csv)).unwrap();
+                tx.query_with_params(unwind_create, &unwind_rows).unwrap();
+                tx.query_with_params(unwind_merge, &unwind_rows).unwrap();
+                tx.query_with_params(unwind_merge, &unwind_rows).unwrap();
+                tx.query_with_params(unwind_unlabelled_merge, &unwind_rows)
+                    .unwrap();
+                tx.query_with_params(unwind_unlabelled_merge, &unwind_rows)
+                    .unwrap();
+                tx.commit().unwrap();
+            } else {
+                db.query("CREATE (:Person {id: 4})").unwrap();
+                db.query_with_params(csv_create, &file(&edges_csv)).unwrap();
+                db.query_with_params(unwind_create, &unwind_rows).unwrap();
+                db.query_with_params(unwind_merge, &unwind_rows).unwrap();
+                db.query_with_params(unwind_merge, &unwind_rows).unwrap();
+                db.query_with_params(unwind_unlabelled_merge, &unwind_rows)
+                    .unwrap();
+                db.query_with_params(unwind_unlabelled_merge, &unwind_rows)
+                    .unwrap();
+            }
+
+            let context = format!("indexed={indexed} explicit={explicit}");
+            assert_eq!(
+                count(&mut db, "MATCH ()-[r:CSV_KNOWS]->() RETURN count(r) AS c"),
+                2,
+                "{context}"
+            );
+            assert_eq!(
+                count(
+                    &mut db,
+                    "MATCH ()-[r:UNWIND_CREATE]->() RETURN count(r) AS c"
+                ),
+                3,
+                "{context}"
+            );
+            assert_eq!(
+                count(
+                    &mut db,
+                    "MATCH ()-[r:UNWIND_MERGE]->() RETURN count(r) AS c"
+                ),
+                3,
+                "{context}"
+            );
+            // src in {1 (Person), 2 (Person + Other), 3 (Person), NULL} -> 4 distinct nodes to Hub.
+            assert_eq!(
+                count(
+                    &mut db,
+                    "MATCH ()-[r:UNLABELLED_HUB]->() RETURN count(r) AS c"
+                ),
+                4,
+                "{context}"
+            );
+        }
+    }
+}
+
+#[test]
+fn merge_relationship_return_handles_unknown_label_and_null_endpoints() {
+    let rows = BTreeMap::from([(
+        "rows".to_string(),
+        Value::List(vec![
+            Value::Map(BTreeMap::from([
+                ("src".to_string(), Value::Int(1)),
+                ("dst".to_string(), Value::Int(2)),
+            ])),
+            Value::Map(BTreeMap::from([
+                ("src".to_string(), Value::Null),
+                ("dst".to_string(), Value::Int(2)),
+            ])),
+            Value::Map(BTreeMap::from([
+                ("src".to_string(), Value::Int(2)),
+                ("dst".to_string(), Value::Int(99)),
+            ])),
+        ]),
+    )]);
+    let unknown_with_props = "UNWIND $rows AS r \
+        MATCH (a:NoSuchLabel {id: r.src}), (b:Person {id: r.dst}) \
+        MERGE (a)-[:KNOWS]->(b) \
+        RETURN a.id AS a, b.id AS b";
+    let unknown_prop_free = "UNWIND $rows AS r \
+        MATCH (a:NoSuchLabel), (b:Person) \
+        MERGE (a)-[:KNOWS]->(b) \
+        RETURN a.id AS a, b.id AS b";
+    let known_with_null = "UNWIND $rows AS r \
+        MATCH (a:Person {id: r.src}), (b:Person {id: r.dst}) \
+        MERGE (a)-[:KNOWS]->(b) \
+        RETURN a.id AS a, b.id AS b";
+    let unlabelled_return = "UNWIND $rows AS r \
+        MATCH (a {id: r.src}), (b:Person {id: r.dst}) \
+        MERGE (a)-[:UNLABELLED_KNOWS]->(b) \
+        RETURN a.id AS a, b.id AS b";
+    let prop_free_return = "UNWIND $rows AS r \
+        MATCH (a:Person {id: r.src}), (b:Hub) \
+        MERGE (a)-[:TO_HUB]->(b) \
+        RETURN a.id AS a";
+
+    for explicit in [false, true] {
+        let mut db = Database::new();
+        db.query("CREATE (:Person {id: 1})").unwrap();
+        db.query("CREATE (:Other {id: 1})").unwrap();
+        db.query("CREATE (:Person {id: 2})").unwrap();
+        db.query("CREATE (:Hub)").unwrap();
+
+        let (r1, r2, r3, r4, r5) = if explicit {
+            let mut tx = db.begin_transaction().unwrap();
+            let r1 = tx.query_with_params(unknown_with_props, &rows).unwrap();
+            let r2 = tx.query_with_params(unknown_prop_free, &rows).unwrap();
+            let r3 = tx.query_with_params(known_with_null, &rows).unwrap();
+            let r4 = tx.query_with_params(unlabelled_return, &rows).unwrap();
+            let r5 = tx.query_with_params(prop_free_return, &rows).unwrap();
+            tx.commit().unwrap();
+            (r1, r2, r3, r4, r5)
+        } else {
+            let r1 = db.query_with_params(unknown_with_props, &rows).unwrap();
+            let r2 = db.query_with_params(unknown_prop_free, &rows).unwrap();
+            let r3 = db.query_with_params(known_with_null, &rows).unwrap();
+            let r4 = db.query_with_params(unlabelled_return, &rows).unwrap();
+            let r5 = db.query_with_params(prop_free_return, &rows).unwrap();
+            (r1, r2, r3, r4, r5)
+        };
+
+        assert!(r1.rows.is_empty(), "explicit={explicit}: {:?}", r1.rows);
+        assert!(r2.rows.is_empty(), "explicit={explicit}: {:?}", r2.rows);
+        assert_eq!(column(&r3, "a"), vec![Value::Int(1)], "explicit={explicit}");
+        assert_eq!(column(&r3, "b"), vec![Value::Int(2)], "explicit={explicit}");
+        assert_eq!(
+            column(&r4, "a"),
+            vec![Value::Int(1), Value::Int(1)],
+            "explicit={explicit}"
+        );
+        assert_eq!(
+            column(&r4, "b"),
+            vec![Value::Int(2), Value::Int(2)],
+            "explicit={explicit}"
+        );
+        assert_eq!(
+            column(&r5, "a"),
+            vec![Value::Int(1), Value::Int(2)],
+            "explicit={explicit}"
+        );
+        assert_eq!(
+            count(&mut db, "MATCH ()-[r:KNOWS]->() RETURN count(r) AS c"),
+            1,
+            "explicit={explicit}"
+        );
+        assert_eq!(
+            count(
+                &mut db,
+                "MATCH ()-[r:UNLABELLED_KNOWS]->() RETURN count(r) AS c"
+            ),
+            2,
+            "explicit={explicit}"
+        );
+        assert_eq!(
+            count(&mut db, "MATCH ()-[r:TO_HUB]->() RETURN count(r) AS c"),
+            2,
+            "explicit={explicit}"
+        );
+    }
 }

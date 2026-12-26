@@ -1,7 +1,7 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-use super::endpoints::resolved_ids;
+use super::super::endpoints::resolved_ids;
 use super::*;
 use hawdb_plan_cypher::BatchRelationshipMerge;
 use hawdb_storage_contracts::mutation::MatchedRelationshipMerge;

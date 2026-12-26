@@ -395,6 +395,10 @@ impl QueryMemoryLedger {
         NonZeroUsize::new(self.inner.budget_bytes).unwrap()
     }
 
+    pub(crate) fn budget_option(&self) -> hawdb_core::ResourceBudgetOption {
+        self.inner.budget_option
+    }
+
     pub(crate) fn source_account(
         &self,
         owner: &'static str,

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::endpoints::EndpointResolutionReport;
 use super::*;
 use crate::store::GraphMutationOutcome;
 use crate::store::{
@@ -52,6 +53,7 @@ struct RecordingStore {
     projected_visits: std::cell::Cell<usize>,
     index_lookups: std::cell::Cell<usize>,
     index_available: bool,
+    rel_type_count: usize,
 }
 
 fn sentinel() -> HawDBError {
@@ -292,7 +294,7 @@ impl GraphExecutionRead for RecordingStore {
     }
 
     fn relationship_count_for_type(&self, _: Option<RelTypeId>) -> usize {
-        unreachable!("unexpected read in mutation preflight")
+        self.rel_type_count
     }
 
     fn visit_relationships_owned(
@@ -987,19 +989,63 @@ fn staged_return_rejects_invalid_or_missing_node_ids() {
     assert!(store.writes.is_empty());
 }
 
-fn endpoint_merge(source: Option<PropertyFilter>, target: Option<PropertyFilter>) -> GraphMutation {
-    GraphMutation::MergeRelationshipsBetweenMatches(
-        hawdb_storage_contracts::mutation::MatchedRelationshipMerge {
-            source_label: "Item".into(),
+fn endpoint_mutation(
+    merge: bool,
+    source_label: &str,
+    source: Option<PropertyFilter>,
+    target_label: &str,
+    target: Option<PropertyFilter>,
+) -> GraphMutation {
+    if merge {
+        GraphMutation::MergeRelationshipsBetweenMatches(
+            hawdb_storage_contracts::mutation::MatchedRelationshipMerge {
+                source_label: source_label.into(),
+                source_filter: source,
+                target_label: target_label.into(),
+                target_filter: target,
+                rel_type: "LINK".into(),
+                rel_match_properties: BTreeMap::new(),
+                on_create_properties: BTreeMap::new(),
+                on_match_assignments: Vec::new(),
+            },
+        )
+    } else {
+        GraphMutation::CreateRelationshipsBetweenMatches(MatchedRelationshipCreate {
+            source_label: source_label.into(),
             source_filter: source,
-            target_label: "Item".into(),
+            target_label: target_label.into(),
             target_filter: target,
             rel_type: "LINK".into(),
-            rel_match_properties: BTreeMap::new(),
-            on_create_properties: BTreeMap::new(),
-            on_match_assignments: Vec::new(),
-        },
-    )
+            rel_properties: BTreeMap::new(),
+        })
+    }
+}
+
+fn endpoint_filters(
+    mutation: &GraphMutation,
+) -> (&Option<PropertyFilter>, &Option<PropertyFilter>) {
+    match mutation {
+        GraphMutation::CreateRelationshipsBetweenMatches(request) => {
+            (&request.source_filter, &request.target_filter)
+        }
+        GraphMutation::MergeRelationshipsBetweenMatches(request) => {
+            (&request.source_filter, &request.target_filter)
+        }
+        other => panic!("unexpected mutation: {other:?}"),
+    }
+}
+
+fn stage_endpoints(
+    mutations: Vec<GraphMutation>,
+    memory: &crate::ExecutionMemoryConfig,
+    task: Option<&RuntimeTaskContext>,
+) -> Result<StagedMutations> {
+    let ledger = QueryMemoryLedger::for_query(memory, task)?;
+    let mut staged = StagedMutations::uncharged_list(&ledger)?;
+    for mutation in mutations {
+        staged.push(mutation)?;
+    }
+    Ok(staged)
 }
 
 fn score_filter(score: i64) -> Option<PropertyFilter> {
@@ -1011,162 +1057,556 @@ fn score_filter(score: i64) -> Option<PropertyFilter> {
 
 #[test]
 fn relationship_endpoints_resolve_each_pattern_once_with_and_without_index() {
-    for indexed in [false, true] {
-        let (mut catalog, mut store) = fixture(3_000);
-        if indexed {
-            catalog.get_or_create_property_index_with_kind(
-                catalog.label_id("Item").unwrap(),
-                "score",
-                hawdb_core::IndexKind::Equality,
-            );
-            store.index_available = true;
-        }
-        let mut mutations = (0..100)
-            .map(|index| endpoint_merge(score_filter(0), score_filter(index * 3)))
-            .collect::<Vec<_>>();
-        let lease = resolve_relationship_merge_endpoints(
-            &mut mutations,
-            &catalog,
-            &store,
-            MutationLimits::default(),
-            &crate::ExecutionMemoryConfig::default(),
-            None,
-        )
-        .unwrap();
-        assert!(lease.is_some());
-        assert_eq!(store.projected_scans.get(), usize::from(!indexed));
-        assert_eq!(store.index_lookups.get(), usize::from(indexed));
-        assert_eq!(
-            store.projected_visits.get(),
-            if indexed { 100 } else { 2_000 }
-        );
-        for (index, mutation) in mutations.iter().enumerate() {
-            let GraphMutation::MergeRelationshipsBetweenMatches(request) = mutation else {
-                panic!()
-            };
+    for merge in [false, true] {
+        for indexed in [false, true] {
+            let (mut catalog, mut store) = fixture(3_000);
+            if indexed {
+                catalog.get_or_create_property_index_with_kind(
+                    catalog.label_id("Item").unwrap(),
+                    "score",
+                    hawdb_core::IndexKind::Equality,
+                );
+                store.index_available = true;
+            }
+            let mutations = (0..100)
+                .map(|index| {
+                    endpoint_mutation(
+                        merge,
+                        "Item",
+                        score_filter(0),
+                        "Item",
+                        score_filter(index * 3),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut staged =
+                stage_endpoints(mutations, &crate::ExecutionMemoryConfig::default(), None).unwrap();
+            let report = staged
+                .resolve_endpoints(&catalog, &store, MutationLimits::default(), None)
+                .unwrap();
+            assert_eq!(report.patterns, 1, "merge={merge} indexed={indexed}");
             assert_eq!(
-                endpoints::resolved_ids(&request.source_filter),
-                &[Value::Int(0)]
+                report.label_scans,
+                usize::from(!indexed),
+                "merge={merge} indexed={indexed}"
             );
             assert_eq!(
-                endpoints::resolved_ids(&request.target_filter),
-                &[Value::Int((index * 3) as i64)]
+                report.index_lookups,
+                usize::from(indexed),
+                "merge={merge} indexed={indexed}"
             );
+            assert_eq!(
+                report.nodes_visited,
+                if indexed { 100 } else { 2_000 },
+                "merge={merge} indexed={indexed}"
+            );
+            assert_eq!(
+                report.rewritten_endpoints, 200,
+                "merge={merge} indexed={indexed}"
+            );
+            assert!(staged.charged_bytes() > std::mem::size_of::<StagedMutations>());
+            assert_eq!(store.projected_scans.get(), usize::from(!indexed));
+            assert_eq!(store.index_lookups.get(), usize::from(indexed));
+            assert_eq!(
+                store.projected_visits.get(),
+                if indexed { 100 } else { 2_000 }
+            );
+            for (index, mutation) in staged.mutations().iter().enumerate() {
+                let (source_filter, target_filter) = endpoint_filters(mutation);
+                assert_eq!(
+                    super::super::endpoints::resolved_ids(source_filter),
+                    &[Value::Int(0)]
+                );
+                assert_eq!(
+                    super::super::endpoints::resolved_ids(target_filter),
+                    &[Value::Int((index * 3) as i64)]
+                );
+            }
+            assert!(store.writes.is_empty());
         }
-        assert!(store.writes.is_empty());
     }
 }
 
 #[test]
 fn relationship_endpoints_refuse_fanout_before_rewriting_rows() {
-    let (catalog, store) = fixture(3_000);
-    let mut mutations = (0..5_000)
-        .map(|_| endpoint_merge(None, score_filter(0)))
-        .collect::<Vec<_>>();
-    let limits = MutationLimits {
-        max_affected_rows: NonZeroUsize::new(2_000).unwrap(),
-        ..MutationLimits::default()
-    };
-    let error = resolve_relationship_merge_endpoints(
-        &mut mutations,
-        &catalog,
-        &store,
-        limits,
-        &crate::ExecutionMemoryConfig::default(),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        error.to_string().contains("max_mutation_affected_rows"),
-        "{error:?}"
-    );
-    assert!(mutations.iter().all(|mutation| matches!(mutation, GraphMutation::MergeRelationshipsBetweenMatches(request) if request.source_filter.is_none())));
-    assert_eq!(store.projected_scans.get(), 2);
-    assert!(store.writes.is_empty());
+    for merge in [false, true] {
+        let (catalog, store) = fixture(3_000);
+        let mutations = (0..5_000)
+            .map(|_| endpoint_mutation(merge, "Item", None, "Item", score_filter(0)))
+            .collect::<Vec<_>>();
+        let limits = MutationLimits {
+            max_affected_rows: NonZeroUsize::new(2_000).unwrap(),
+            ..MutationLimits::default()
+        };
+        let mut staged =
+            stage_endpoints(mutations, &crate::ExecutionMemoryConfig::default(), None).unwrap();
+        let error = staged
+            .resolve_endpoints(&catalog, &store, limits, None)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("mutation would exceed max_mutation_affected_rows"),
+            "merge={merge}: {error:?}"
+        );
+        assert!(staged
+            .mutations()
+            .iter()
+            .all(|mutation| endpoint_filters(mutation).0.is_none()));
+        assert_eq!(store.projected_scans.get(), 2);
+        assert!(store.writes.is_empty());
+    }
 }
 
 #[test]
 fn relationship_endpoints_skip_empty_pairs_and_refuse_memory_or_cancellation() {
-    let (catalog, store) = fixture(3_000);
-    let mut mutations = vec![endpoint_merge(None, score_filter(-1))];
-    resolve_relationship_merge_endpoints(
-        &mut mutations,
-        &catalog,
-        &store,
-        MutationLimits::default(),
-        &crate::ExecutionMemoryConfig::default(),
-        None,
-    )
-    .unwrap();
-    let GraphMutation::MergeRelationshipsBetweenMatches(request) = &mutations[0] else {
-        panic!()
-    };
-    assert!(endpoints::resolved_ids(&request.source_filter).is_empty());
-    assert!(endpoints::resolved_ids(&request.target_filter).is_empty());
-    let mut mutations = vec![endpoint_merge(None, score_filter(0))];
-    let memory = crate::ExecutionMemoryConfig {
-        query_memory_bytes: NonZeroUsize::new(64).unwrap(),
-        ..crate::ExecutionMemoryConfig::default()
-    };
-    let error = resolve_relationship_merge_endpoints(
-        &mut mutations,
-        &catalog,
-        &store,
-        MutationLimits::default(),
-        &memory,
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(&error, HawDBError::ResourceBudgetExceeded(budget) if budget.budget_option == hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes),
-        "{error:?}"
-    );
-    let token = RuntimeCancellationToken::new();
-    token.cancel();
-    let task = RuntimeTaskContext::without_deadline(token);
-    assert!(resolve_relationship_merge_endpoints(
-        &mut mutations,
-        &catalog,
-        &store,
-        MutationLimits::default(),
-        &crate::ExecutionMemoryConfig::default(),
-        Some(&task)
-    )
-    .is_err());
-    assert!(store.writes.is_empty());
+    for merge in [false, true] {
+        let (catalog, store) = fixture(3_000);
+        let mut staged = stage_endpoints(
+            vec![endpoint_mutation(
+                merge,
+                "Item",
+                None,
+                "Item",
+                score_filter(-1),
+            )],
+            &crate::ExecutionMemoryConfig::default(),
+            None,
+        )
+        .unwrap();
+        staged
+            .resolve_endpoints(&catalog, &store, MutationLimits::default(), None)
+            .unwrap();
+        let (source_filter, target_filter) = endpoint_filters(&staged.mutations()[0]);
+        assert!(super::super::endpoints::resolved_ids(source_filter).is_empty());
+        assert!(super::super::endpoints::resolved_ids(target_filter).is_empty());
+
+        let memory = crate::ExecutionMemoryConfig {
+            query_memory_bytes: NonZeroUsize::new(std::mem::size_of::<StagedMutations>() + 64)
+                .unwrap(),
+            ..crate::ExecutionMemoryConfig::default()
+        };
+        let mut staged = stage_endpoints(
+            vec![endpoint_mutation(
+                merge,
+                "Item",
+                None,
+                "Item",
+                score_filter(0),
+            )],
+            &memory,
+            None,
+        )
+        .unwrap();
+        let error = staged
+            .resolve_endpoints(&catalog, &store, MutationLimits::default(), None)
+            .unwrap_err();
+        assert!(
+            matches!(&error, HawDBError::ResourceBudgetExceeded(budget) if budget.budget_option == hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes),
+            "merge={merge}: {error:?}"
+        );
+        assert!(endpoint_filters(&staged.mutations()[0]).0.is_none());
+
+        let token = RuntimeCancellationToken::new();
+        token.cancel();
+        let task = RuntimeTaskContext::without_deadline(token);
+        let mut staged = stage_endpoints(
+            vec![endpoint_mutation(
+                merge,
+                "Item",
+                None,
+                "Item",
+                score_filter(0),
+            )],
+            &crate::ExecutionMemoryConfig::default(),
+            Some(&task),
+        )
+        .unwrap();
+        assert!(staged
+            .resolve_endpoints(&catalog, &store, MutationLimits::default(), Some(&task))
+            .is_err());
+        assert!(store.writes.is_empty());
+    }
 }
 
 #[test]
 fn relationship_endpoints_keep_unlabelled_matches_distinct_from_empty_named_labels() {
-    let (mut catalog, store) = fixture(3);
-    catalog.get_or_create_label("");
-    let mut mutation = endpoint_merge(score_filter(0), score_filter(1));
-    let GraphMutation::MergeRelationshipsBetweenMatches(request) = &mut mutation else {
-        panic!()
+    for merge in [false, true] {
+        let (mut catalog, store) = fixture(3);
+        catalog.get_or_create_label("");
+        let mut staged = stage_endpoints(
+            vec![endpoint_mutation(
+                merge,
+                "",
+                score_filter(0),
+                "",
+                score_filter(1),
+            )],
+            &crate::ExecutionMemoryConfig::default(),
+            None,
+        )
+        .unwrap();
+        let report = staged
+            .resolve_endpoints(&catalog, &store, MutationLimits::default(), None)
+            .unwrap();
+        let (source_filter, target_filter) = endpoint_filters(&staged.mutations()[0]);
+        assert_eq!(
+            super::super::endpoints::resolved_ids(source_filter),
+            &[Value::Int(0)]
+        );
+        assert_eq!(
+            super::super::endpoints::resolved_ids(target_filter),
+            &[Value::Int(1)]
+        );
+        assert_eq!(report.patterns, 1);
+        assert_eq!(report.label_scans, 1);
+        assert_eq!(report.index_lookups, 0);
+        assert_eq!(report.rewritten_endpoints, 2);
+        assert_eq!(store.projected_scans.get(), 1);
+        assert_eq!(store.projected_visits.get(), 3);
+    }
+}
+
+#[test]
+fn relationship_endpoints_flatten_conjunctions_and_use_secondary_index() {
+    for merge in [false, true] {
+        let (mut catalog, mut store) = fixture(30);
+        let item = catalog.label_id("Item").unwrap();
+        // Give every node an extra property `alpha` that sorts before `score`.
+        for node in &mut store.nodes {
+            node.properties
+                .insert("alpha".into(), Value::String("ok".into()));
+        }
+        catalog.get_or_create_property_index_with_kind(
+            item,
+            "score",
+            hawdb_core::IndexKind::Equality,
+        );
+        store.index_available = true;
+
+        let alpha_eq = PropertyFilter::Eq {
+            property: "alpha".into(),
+            value: Value::String("ok".into()),
+        };
+        let score_eq = |s| PropertyFilter::Eq {
+            property: "score".into(),
+            value: Value::Int(s),
+        };
+        let mutations = vec![
+            // Nested + unsorted conjunction on ["alpha", "score"], with index on secondary "score".
+            endpoint_mutation(
+                merge,
+                "Item",
+                Some(PropertyFilter::And(vec![
+                    score_eq(0),
+                    PropertyFilter::And(vec![alpha_eq.clone(), alpha_eq.clone()]),
+                ])),
+                "Item",
+                Some(PropertyFilter::And(vec![alpha_eq.clone(), score_eq(3)])),
+            ),
+            // Empty `And([])` behaves like property-free `None` (bare IdIn / IdEq).
+            endpoint_mutation(
+                merge,
+                "Item",
+                Some(PropertyFilter::And(Vec::new())),
+                "Item",
+                Some(PropertyFilter::Or(Vec::new())),
+            ),
+            // Conflicting equalities and NULL equality both match zero nodes without scanning.
+            endpoint_mutation(
+                merge,
+                "Item",
+                Some(PropertyFilter::And(vec![score_eq(0), score_eq(3)])),
+                "Item",
+                Some(PropertyFilter::Eq {
+                    property: "score".into(),
+                    value: Value::Null,
+                }),
+            ),
+        ];
+        let mut staged =
+            stage_endpoints(mutations, &crate::ExecutionMemoryConfig::default(), None).unwrap();
+        let report = staged
+            .resolve_endpoints(&catalog, &store, MutationLimits::default(), None)
+            .unwrap();
+        // Patterns: (Some(Item), ["alpha", "score"]) via index + (Some(Item), []) via scan.
+        assert_eq!(report.patterns, 2, "merge={merge}: {report:?}");
+        assert_eq!(report.index_lookups, 1, "merge={merge}: {report:?}");
+        assert_eq!(report.label_scans, 1, "merge={merge}: {report:?}");
+        assert_eq!(store.index_lookups.get(), 1);
+        assert_eq!(store.projected_scans.get(), 1);
+
+        // Row 0: both sides flattened — no nested `PropertyFilter::And`.
+        let (src0, dst0) = endpoint_filters(&staged.mutations()[0]);
+        assert_eq!(
+            super::super::endpoints::resolved_ids(src0),
+            &[Value::Int(0)]
+        );
+        assert_eq!(
+            super::super::endpoints::resolved_ids(dst0),
+            &[Value::Int(3)]
+        );
+        for filter in [src0, dst0] {
+            let Some(PropertyFilter::And(conjuncts)) = filter else {
+                panic!("expected flat And conjunction: {filter:?}");
+            };
+            assert!(
+                !conjuncts
+                    .iter()
+                    .any(|c| matches!(c, PropertyFilter::And(_))),
+                "conjunction was not flattened: {conjuncts:?}"
+            );
+        }
+
+        // Row 1: empty `And([])` became bare `IdIn([])` (collapsed because target is `Or([])`).
+        let (src1, dst1) = endpoint_filters(&staged.mutations()[1]);
+        assert!(matches!(src1, Some(PropertyFilter::IdIn { values }) if values.is_empty()));
+        assert!(super::super::endpoints::resolved_ids(dst1).is_empty());
+
+        // Row 2: conflicting equalities and NULL equality both resolve to empty without scanning.
+        let (src2, dst2) = endpoint_filters(&staged.mutations()[2]);
+        assert!(super::super::endpoints::resolved_ids(src2).is_empty());
+        assert!(super::super::endpoints::resolved_ids(dst2).is_empty());
+
+        // Second pass over already-resolved batch is an idempotent no-op.
+        let second = staged
+            .resolve_endpoints(&catalog, &store, MutationLimits::default(), None)
+            .unwrap();
+        assert_eq!(second, EndpointResolutionReport::default());
+    }
+}
+
+#[test]
+fn relationship_endpoints_enforce_max_operations_by_mutation_kind() {
+    let (catalog, store) = fixture(12); // 8 Item nodes (indices 0,1,3,4,6,7,9,10)
+    let limits = MutationLimits {
+        max_operations: NonZeroUsize::new(10).unwrap(),
+        max_affected_rows: NonZeroUsize::new(100).unwrap(),
+        ..MutationLimits::default()
     };
-    request.source_label.clear();
-    request.target_label.clear();
-    let mut mutations = vec![mutation];
-    resolve_relationship_merge_endpoints(
-        &mut mutations,
-        &catalog,
-        &store,
-        MutationLimits::default(),
-        &crate::ExecutionMemoryConfig::default(),
-        None,
-    )
-    .unwrap();
-    let GraphMutation::MergeRelationshipsBetweenMatches(request) = &mutations[0] else {
-        panic!()
-    };
+
+    // Two rows of 8 x 1 = 8 pairs (total 16 pairs):
+    // - CREATE always emits 16 ops (> 10), so preflight refuses before rewriting.
+    let create_rows = vec![
+        endpoint_mutation(false, "Item", None, "Item", score_filter(0)),
+        endpoint_mutation(false, "Item", None, "Item", score_filter(0)),
+    ];
+    let mut create_staged =
+        stage_endpoints(create_rows, &crate::ExecutionMemoryConfig::default(), None).unwrap();
+    let error = create_staged
+        .resolve_endpoints(&catalog, &store, limits, None)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("mutation would exceed max_mutation_operations 10"),
+        "{error:?}"
+    );
+    assert!(create_staged
+        .mutations()
+        .iter()
+        .all(|mutation| endpoint_filters(mutation).0.is_none()));
+
+    // - MERGE rows of 8 pairs each may match existing edges (0 ops), so cumulative
+    //   preflight does not falsely refuse across rows when each row <= max_operations.
+    let merge_rows = vec![
+        endpoint_mutation(true, "Item", None, "Item", score_filter(0)),
+        endpoint_mutation(true, "Item", None, "Item", score_filter(0)),
+    ];
+    let mut merge_staged =
+        stage_endpoints(merge_rows, &crate::ExecutionMemoryConfig::default(), None).unwrap();
+    merge_staged
+        .resolve_endpoints(&catalog, &store, limits, None)
+        .unwrap();
+
+    // - MERGE with a single row of 8 x 8 = 64 pairs (> 10) still fails before rewriting.
+    let big_merge = vec![endpoint_mutation(true, "Item", None, "Item", None)];
+    let mut big_merge_staged =
+        stage_endpoints(big_merge, &crate::ExecutionMemoryConfig::default(), None).unwrap();
+    let error = big_merge_staged
+        .resolve_endpoints(&catalog, &store, limits, None)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("mutation would exceed max_mutation_operations 10"),
+        "{error:?}"
+    );
+    assert!(endpoint_filters(&big_merge_staged.mutations()[0])
+        .0
+        .is_none());
+}
+
+#[test]
+fn relationship_endpoints_skip_unknown_labels_and_bound_scan_memory() {
+    for merge in [false, true] {
+        let (catalog, store) = fixture(3_000); // 2,000 Item nodes
+        let tight_limits = MutationLimits {
+            max_affected_rows: NonZeroUsize::new(5).unwrap(),
+            ..MutationLimits::default()
+        };
+        // Even though `Item` has 2,000 nodes (> max_affected_rows = 5), an
+        // unknown target label is a commit no-op and must not fail preflight.
+        let mut unknown = stage_endpoints(
+            vec![endpoint_mutation(
+                merge,
+                "Item",
+                None,
+                "Missing",
+                score_filter(0),
+            )],
+            &crate::ExecutionMemoryConfig {
+                query_memory_bytes: NonZeroUsize::new(std::mem::size_of::<StagedMutations>() + 256)
+                    .unwrap(),
+                ..crate::ExecutionMemoryConfig::default()
+            },
+            None,
+        )
+        .unwrap();
+        let report = unknown
+            .resolve_endpoints(&catalog, &store, tight_limits, None)
+            .unwrap();
+        assert_eq!(report.patterns, 0, "merge={merge}: {report:?}");
+        assert_eq!(store.projected_scans.get(), 0, "merge={merge}");
+        assert_eq!(store.projected_visits.get(), 0, "merge={merge}");
+        let (src, dst) = endpoint_filters(&unknown.mutations()[0]);
+        assert!(super::super::endpoints::resolved_ids(src).is_empty());
+        assert!(super::super::endpoints::resolved_ids(dst).is_empty());
+
+        // With a known target label and small query memory (enough for 5 capped
+        // ids + scan overhead, far smaller than 2,000 retained ids), the scan
+        // bounds per-key retention, stops once every key in the pattern exceeds
+        // the limit, and surfaces `max_mutation_affected_rows 5` instead of
+        // failing on memory budget.
+        let bounded_memory = crate::ExecutionMemoryConfig {
+            query_memory_bytes: NonZeroUsize::new(8 * 1024).unwrap(),
+            ..crate::ExecutionMemoryConfig::default()
+        };
+        let mut fanout = stage_endpoints(
+            vec![endpoint_mutation(
+                merge,
+                "Item",
+                None,
+                "Item",
+                score_filter(0),
+            )],
+            &bounded_memory,
+            None,
+        )
+        .unwrap();
+        let error = fanout
+            .resolve_endpoints(&catalog, &store, tight_limits, None)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("mutation would exceed max_mutation_affected_rows 5"),
+            "merge={merge}: {error:?}"
+        );
+        assert!(endpoint_filters(&fanout.mutations()[0]).0.is_none());
+        // Pattern 1 (`Item`, []) stops after 6 distinct nodes; pattern 2 (`Item`, ["score"]) scans 2,000.
+        assert_eq!(store.projected_visits.get(), 6 + 2_000, "merge={merge}");
+    }
+}
+
+#[test]
+fn relationship_endpoints_preserve_unkeyed_filters_and_exactness_guard() {
+    let (catalog, store) = fixture(12); // 8 Item nodes
+    let range = Some(PropertyFilter::Range {
+        property: "score".into(),
+        lower: Some((Value::Int(0), true)),
+        upper: Some((Value::Int(6), true)),
+    });
+    let mutations = vec![
+        // Row 0 has an unkeyed Range filter on target -> exact becomes false.
+        endpoint_mutation(false, "Item", score_filter(0), "Item", range.clone()),
+        // Row 1 has an empty target, but because Row 0's count is unknown until
+        // commit, Row 1 must retain its source ids so commit still checks bounds.
+        endpoint_mutation(false, "Item", None, "Item", score_filter(-1)),
+    ];
+    let mut staged =
+        stage_endpoints(mutations, &crate::ExecutionMemoryConfig::default(), None).unwrap();
+    staged
+        .resolve_endpoints(&catalog, &store, MutationLimits::default(), None)
+        .unwrap();
+    let (src0, dst0) = endpoint_filters(&staged.mutations()[0]);
     assert_eq!(
-        endpoints::resolved_ids(&request.source_filter),
+        super::super::endpoints::resolved_ids(src0),
+        &[Value::Int(0)]
+    );
+    assert_eq!(dst0, &range);
+    let (src1, dst1) = endpoint_filters(&staged.mutations()[1]);
+    assert_eq!(super::super::endpoints::resolved_ids(src1).len(), 8);
+    assert!(super::super::endpoints::resolved_ids(dst1).is_empty());
+}
+
+#[test]
+fn relationship_endpoints_merge_parallel_edge_upper_bound_controls_empty_collapse() {
+    let (mut catalog, mut store) = fixture(12); // 8 Item nodes
+    catalog.get_or_create_rel_type("LINK");
+    let mutations = || {
+        vec![
+            // Row 0: 1x1 pair on existing rel_type "LINK" (nodes 0 and 3 are Item).
+            endpoint_mutation(true, "Item", score_filter(0), "Item", score_filter(3)),
+            // Row 1: 8 sources x 0 targets.
+            endpoint_mutation(true, "Item", None, "Item", score_filter(-1)),
+        ]
+    };
+
+    // With 3 existing LINK edges, Row 0 can emit up to 3 rows (max_affected = 3).
+    // Under max_affected_rows = 10, 3 + 8 > 10 so Row 1 must preserve its 8 source ids
+    // so storage enforces the exact remaining_rows bound.
+    store.rel_type_count = 3;
+    let tight = MutationLimits {
+        max_affected_rows: NonZeroUsize::new(10).unwrap(),
+        ..MutationLimits::default()
+    };
+    let mut staged =
+        stage_endpoints(mutations(), &crate::ExecutionMemoryConfig::default(), None).unwrap();
+    staged
+        .resolve_endpoints(&catalog, &store, tight, None)
+        .unwrap();
+    let (src0, dst0) = endpoint_filters(&staged.mutations()[0]);
+    assert_eq!(
+        super::super::endpoints::resolved_ids(src0),
         &[Value::Int(0)]
     );
     assert_eq!(
-        endpoints::resolved_ids(&request.target_filter),
-        &[Value::Int(1)]
+        super::super::endpoints::resolved_ids(dst0),
+        &[Value::Int(3)]
     );
-    assert_eq!(store.projected_scans.get(), 1);
-    assert_eq!(store.projected_visits.get(), 3);
+    let (src1, dst1) = endpoint_filters(&staged.mutations()[1]);
+    assert_eq!(super::super::endpoints::resolved_ids(src1).len(), 8);
+    assert!(super::super::endpoints::resolved_ids(dst1).is_empty());
+
+    // Under max_affected_rows = 11, even the worst case (3 + 8 = 11) fits, so Row 1
+    // safely collapses its source to &[] without copying ids.
+    let ample = MutationLimits {
+        max_affected_rows: NonZeroUsize::new(11).unwrap(),
+        ..MutationLimits::default()
+    };
+    let mut staged =
+        stage_endpoints(mutations(), &crate::ExecutionMemoryConfig::default(), None).unwrap();
+    staged
+        .resolve_endpoints(&catalog, &store, ample, None)
+        .unwrap();
+    let (src1, dst1) = endpoint_filters(&staged.mutations()[1]);
+    assert!(super::super::endpoints::resolved_ids(src1).is_empty());
+    assert!(super::super::endpoints::resolved_ids(dst1).is_empty());
+
+    // With <= 1 existing LINK edge, parallel matches are impossible (max_affected = 1),
+    // so even max_affected_rows = 9 (1 + 8 == 9) safely collapses Row 1.
+    store.rel_type_count = 1;
+    let exact_limit = MutationLimits {
+        max_affected_rows: NonZeroUsize::new(9).unwrap(),
+        ..MutationLimits::default()
+    };
+    let mut staged =
+        stage_endpoints(mutations(), &crate::ExecutionMemoryConfig::default(), None).unwrap();
+    staged
+        .resolve_endpoints(&catalog, &store, exact_limit, None)
+        .unwrap();
+    let (src1, dst1) = endpoint_filters(&staged.mutations()[1]);
+    assert!(super::super::endpoints::resolved_ids(src1).is_empty());
+    assert!(super::super::endpoints::resolved_ids(dst1).is_empty());
 }

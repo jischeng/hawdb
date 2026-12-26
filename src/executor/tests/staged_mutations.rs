@@ -20,7 +20,9 @@ use hawdb_executor::mutation::{
     StagedMutations,
 };
 use hawdb_executor::Row;
-use hawdb_plan_cypher::{BatchMatchedRelationship, BatchMutationOperation, BatchMutationValue};
+use hawdb_plan_cypher::{
+    BatchMatchedRelationship, BatchMutationOperation, BatchMutationValue, BatchRelationshipMerge,
+};
 use hawdb_storage::mutation::{GraphMutation, MutationLimits, PropertyFilter};
 use hawdb_storage::store::GraphStore;
 use std::mem::size_of;
@@ -172,7 +174,7 @@ fn resolved_endpoints_create_exactly_what_per_row_scans_create() {
             ),
             (
                 relationship(&[("id", "src")], "Missing", &[("id", "dst")]),
-                1,
+                0,
             ),
         ] {
             let rows = rows();
@@ -199,7 +201,7 @@ fn resolved_endpoints_create_exactly_what_per_row_scans_create() {
             )
             .unwrap();
             let report = staged
-                .resolve_matched_endpoints(
+                .resolve_endpoints(
                     &catalog,
                     &GraphStoreExecutionAdapter(&store),
                     MutationLimits::default(),
@@ -248,7 +250,7 @@ fn resolved_endpoints_create_exactly_what_per_row_scans_create() {
     )
     .unwrap();
     let report = staged
-        .resolve_matched_endpoints(
+        .resolve_endpoints(
             &catalog,
             &GraphStoreExecutionAdapter(&store),
             MutationLimits::default(),
@@ -281,7 +283,7 @@ fn duplicate_endpoints_keep_the_cartesian_product() {
     )
     .unwrap();
     staged
-        .resolve_matched_endpoints(
+        .resolve_endpoints(
             &catalog,
             &GraphStoreExecutionAdapter(&store),
             MutationLimits::default(),
@@ -309,7 +311,7 @@ fn endpoint_resolution_stops_when_cancelled() {
     token.cancel();
     let task = RuntimeTaskContext::new(token, None);
     let error = staged
-        .resolve_matched_endpoints(
+        .resolve_endpoints(
             &catalog,
             &GraphStoreExecutionAdapter(&store),
             MutationLimits::default(),
@@ -341,7 +343,7 @@ fn unwind_lists_stay_uncharged_and_endpoint_maps_fail_closed_on_the_ledger() {
     // The scans and id maps built by endpoint resolution are charged.
     let (catalog, store) = graph(false);
     let error = staged
-        .resolve_matched_endpoints(
+        .resolve_endpoints(
             &catalog,
             &GraphStoreExecutionAdapter(&store),
             MutationLimits::default(),
@@ -414,12 +416,8 @@ fn fan_out_beyond_the_affected_row_limit_fails_before_copying_ids() {
         let ledger = ledger(256 * 1024 * 1024);
         let mut staged =
             stage_unwind_mutations(&rows, "r", &operation, limits, &ledger, None).unwrap();
-        let resolved = staged.resolve_matched_endpoints(
-            &catalog,
-            &GraphStoreExecutionAdapter(&store),
-            limits,
-            None,
-        );
+        let resolved =
+            staged.resolve_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None);
         let id_led = |mutation: &GraphMutation| {
             let GraphMutation::CreateRelationshipsBetweenMatches(request) = mutation else {
                 panic!("{mutation:?}");
@@ -494,7 +492,7 @@ fn unwind_id_copies_are_charged_and_fail_closed_on_the_ledger() {
     )
     .unwrap();
     staged
-        .resolve_matched_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
+        .resolve_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
         .unwrap();
     drop(staged);
 
@@ -505,7 +503,7 @@ fn unwind_id_copies_are_charged_and_fail_closed_on_the_ledger() {
         stage_unwind_mutations(&rows, "r", &operation, limits, &ledger_small, None).unwrap();
     assert_eq!(staged.charged_bytes(), size_of::<StagedMutations>());
     let error = staged
-        .resolve_matched_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
+        .resolve_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
         .unwrap_err();
     assert!(
         matches!(error, HawDBError::ResourceBudgetExceeded(_)),
@@ -523,7 +521,7 @@ fn unwind_id_copies_are_charged_and_fail_closed_on_the_ledger() {
     )
     .unwrap();
     staged
-        .resolve_matched_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
+        .resolve_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
         .unwrap();
     assert!(
         staged.charged_bytes() > rows.len() * ODD_PEOPLE * size_of::<Value>(),
@@ -620,4 +618,483 @@ fn create_node_lists_execute_through_the_storage_neutral_batch_contract() {
         rows,
         vec![BTreeMap::from([("total".into(), Value::Int(1))])]
     );
+}
+
+fn relationship_for_kind(
+    merge: bool,
+    source_label: &str,
+    source: &[(&str, &str)],
+    target_label: &str,
+    target: &[(&str, &str)],
+) -> BatchMutationOperation {
+    let properties = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(property, column)| {
+                (
+                    (*property).to_string(),
+                    BatchMutationValue::RowProperty((*column).to_string()),
+                )
+            })
+            .collect()
+    };
+    if merge {
+        BatchMutationOperation::MergeRelationship(Box::new(BatchRelationshipMerge {
+            source_variable: "a".into(),
+            source_label: source_label.into(),
+            source_properties: properties(source),
+            target_variable: "b".into(),
+            target_label: target_label.into(),
+            target_properties: properties(target),
+            rel_type: "KNOWS".into(),
+            rel_match_properties: BTreeMap::new(),
+            on_create_properties: BTreeMap::from([(
+                "w".to_string(),
+                BatchMutationValue::RowProperty("w".into()),
+            )]),
+            returns: None,
+        }))
+    } else {
+        BatchMutationOperation::CreateMatchedRelationship(Box::new(BatchMatchedRelationship {
+            source_label: source_label.into(),
+            source_properties: properties(source),
+            target_label: target_label.into(),
+            target_properties: properties(target),
+            rel_type: "KNOWS".into(),
+            rel_properties: BTreeMap::from([(
+                "w".to_string(),
+                BatchMutationValue::RowProperty("w".into()),
+            )]),
+        }))
+    }
+}
+
+#[test]
+fn unified_resolver_matches_unresolved_commit_for_create_and_merge_including_unlabelled_and_property_free(
+) {
+    // Rows exercising duplicates (id: 7), cross-label unlabelled match (id: 3
+    // matches both Person and Other), misses, wrong types, and NULL endpoints.
+    let small_rows = vec![
+        row(&[
+            ("src", Value::Int(3)),
+            ("dst", Value::Int(7)),
+            ("w", Value::Int(1)),
+        ]),
+        row(&[
+            ("src", Value::Int(7)),
+            ("dst", Value::Int(7)),
+            ("w", Value::Int(2)),
+        ]),
+        row(&[
+            ("src", Value::Int(3)),
+            ("dst", Value::Int(7)),
+            ("w", Value::Int(3)),
+        ]),
+        row(&[
+            ("src", Value::Int(1)),
+            ("dst", Value::Int(PEOPLE + 5)),
+            ("w", Value::Int(4)),
+        ]),
+        row(&[
+            ("src", Value::Null),
+            ("dst", Value::Int(1)),
+            ("w", Value::Int(5)),
+        ]),
+        row(&[
+            ("src", Value::Int(1)),
+            ("dst", Value::Null),
+            ("w", Value::Int(6)),
+        ]),
+        row(&[
+            ("src", Value::String("3".into())),
+            ("dst", Value::Int(3)),
+            ("w", Value::Int(7)),
+        ]),
+    ];
+
+    for merge in [false, true] {
+        for indexed in [false, true] {
+            for (source_label, source_props, target_label, target_props, expected_patterns) in [
+                // Unlabelled source with property + labelled target with property.
+                ("", &[("id", "src")][..], "Person", &[("id", "dst")][..], 2),
+                // Both endpoints unlabelled with properties (one shared pattern).
+                ("", &[("id", "src")][..], "", &[("id", "dst")][..], 1),
+                // Property-free labelled target + keyed labelled source.
+                ("Person", &[("id", "src")][..], "Other", &[][..], 2),
+                // Unlabelled property-free endpoint + keyed labelled source.
+                ("Other", &[("id", "src")][..], "", &[][..], 2),
+                // Unknown target label skips scanning the peer label completely.
+                (
+                    "Person",
+                    &[("id", "src")][..],
+                    "Missing",
+                    &[("id", "dst")][..],
+                    0,
+                ),
+            ] {
+                let operation = relationship_for_kind(
+                    merge,
+                    source_label,
+                    source_props,
+                    target_label,
+                    target_props,
+                );
+                let (mut expected_catalog, mut expected_store) = graph(indexed);
+                let unresolved = materialize_unwind_mutations(
+                    &small_rows,
+                    "r",
+                    &operation,
+                    MutationLimits::default(),
+                    None,
+                )
+                .unwrap();
+                let expected = commit(&mut expected_store, &mut expected_catalog, unresolved);
+
+                let (mut catalog, mut store) = graph(indexed);
+                let mut staged = stage_unwind_mutations(
+                    &small_rows,
+                    "r",
+                    &operation,
+                    MutationLimits::default(),
+                    &ledger(256 * 1024 * 1024),
+                    None,
+                )
+                .unwrap();
+                let report = staged
+                    .resolve_endpoints(
+                        &catalog,
+                        &GraphStoreExecutionAdapter(&store),
+                        MutationLimits::default(),
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    report.patterns, expected_patterns,
+                    "merge={merge} indexed={indexed} {operation:?}"
+                );
+                assert_eq!(
+                    report.label_scans + report.index_lookups,
+                    expected_patterns,
+                    "merge={merge} indexed={indexed} {operation:?}"
+                );
+                let (mutations, _charge) = staged.into_parts();
+                let actual = commit(&mut store, &mut catalog, mutations);
+                assert_eq!(
+                    actual, expected,
+                    "merge={merge} indexed={indexed} {operation:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn merge_id_copies_charge_the_statement_ledger_and_preserve_idempotent_max_operations() {
+    let operation = relationship_for_kind(
+        true,
+        "Person",
+        &[("kind", "kind")],
+        "Person",
+        &[("id", "dst")],
+    );
+    let limits = affected_rows(10_000_000);
+    let (mut catalog, mut store) = graph(false);
+    let rows = fan_out_rows(200, 1);
+
+    // Tight ledger refuses MERGE id copies on the shared statement ledger.
+    let tight = ledger(1024 * 1024);
+    let mut staged = stage_unwind_mutations(&rows, "r", &operation, limits, &tight, None).unwrap();
+    let error = staged
+        .resolve_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
+        .unwrap_err();
+    assert!(
+        matches!(error, HawDBError::ResourceBudgetExceeded(_)),
+        "{error:?}"
+    );
+
+    // With room, MERGE id copies are retained on `StagedMutations::charged_bytes()`.
+    let mut staged = stage_unwind_mutations(
+        &rows,
+        "r",
+        &operation,
+        limits,
+        &ledger(256 * 1024 * 1024),
+        None,
+    )
+    .unwrap();
+    staged
+        .resolve_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
+        .unwrap();
+    assert!(
+        staged.charged_bytes() > rows.len() * ODD_PEOPLE * size_of::<Value>(),
+        "{}",
+        staged.charged_bytes()
+    );
+
+    // Commit once so all `ODD_PEOPLE` relationships already exist.
+    let one_row = fan_out_rows(1, 1);
+    let mut seed = stage_unwind_mutations(
+        &one_row,
+        "r",
+        &operation,
+        limits,
+        &ledger(256 * 1024 * 1024),
+        None,
+    )
+    .unwrap();
+    seed.resolve_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
+        .unwrap();
+    let (mutations, _charge) = seed.into_parts();
+    assert_eq!(
+        commit(&mut store, &mut catalog, mutations).len(),
+        ODD_PEOPLE
+    );
+
+    // Re-running 3 MERGE rows against already-existing edges with
+    // `max_operations == ODD_PEOPLE` succeeds (each row checks `0 + ODD_PEOPLE
+    // <= max_operations` and creates 0 new ops), matching unresolved commit.
+    let remerge_limits = MutationLimits {
+        max_operations: NonZeroUsize::new(ODD_PEOPLE).unwrap(),
+        max_affected_rows: NonZeroUsize::new(ODD_PEOPLE * 3).unwrap(),
+        max_result_rows: NonZeroUsize::new(ODD_PEOPLE * 3).unwrap(),
+        max_result_payload_bytes: NonZeroUsize::new(usize::MAX).unwrap(),
+    };
+    let three_rows = fan_out_rows(3, 1);
+    let mut remerge = stage_unwind_mutations(
+        &three_rows,
+        "r",
+        &operation,
+        remerge_limits,
+        &ledger(256 * 1024 * 1024),
+        None,
+    )
+    .unwrap();
+    remerge
+        .resolve_endpoints(
+            &catalog,
+            &GraphStoreExecutionAdapter(&store),
+            remerge_limits,
+            None,
+        )
+        .unwrap();
+    let (mutations, _charge) = remerge.into_parts();
+    let summary = store
+        .commit_mutations_with_limits(&mut catalog, mutations, remerge_limits)
+        .unwrap();
+    assert_eq!(summary.rows.len(), ODD_PEOPLE * 3);
+    assert!(summary
+        .rows
+        .iter()
+        .all(|row| row.get("created") == Some(&Value::Bool(false))));
+}
+
+#[test]
+fn merge_with_parallel_edges_keeps_tight_limit_equivalence_on_later_empty_row() {
+    let build = || {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::default();
+        let a = store
+            .create_node(
+                &mut catalog,
+                "Person",
+                BTreeMap::from([("id".into(), Value::Int(1))]),
+            )
+            .unwrap();
+        let b = store
+            .create_node(
+                &mut catalog,
+                "Person",
+                BTreeMap::from([("id".into(), Value::Int(2))]),
+            )
+            .unwrap();
+        // Three pre-existing parallel KNOWS edges between node 1 and node 2.
+        for edge in 0..3 {
+            store
+                .create_relationship(
+                    &mut catalog,
+                    a,
+                    b,
+                    "KNOWS",
+                    BTreeMap::from([("tag".into(), Value::Int(edge))]),
+                )
+                .unwrap();
+        }
+        // Four nodes sharing id=10 so Row 1's source matches 4 nodes while its target misses.
+        for _ in 0..4 {
+            store
+                .create_node(
+                    &mut catalog,
+                    "Person",
+                    BTreeMap::from([("id".into(), Value::Int(10))]),
+                )
+                .unwrap();
+        }
+        (catalog, store)
+    };
+    let operation =
+        relationship_for_kind(true, "Person", &[("id", "src")], "Person", &[("id", "dst")]);
+    let rows = vec![
+        row(&[
+            ("src", Value::Int(1)),
+            ("dst", Value::Int(2)),
+            ("w", Value::Int(1)),
+        ]),
+        row(&[
+            ("src", Value::Int(10)),
+            ("dst", Value::Int(999)),
+            ("w", Value::Int(2)),
+        ]),
+    ];
+    let limits = affected_rows(5);
+
+    let (mut expected_catalog, mut expected_store) = build();
+    let unresolved = materialize_unwind_mutations(&rows, "r", &operation, limits, None).unwrap();
+    let expected = expected_store
+        .commit_mutations_with_limits(&mut expected_catalog, unresolved, limits)
+        .map(|summary| summary.rows)
+        .map_err(|error| error.to_string());
+    assert!(
+        matches!(&expected, Err(message) if message.contains("mutation would exceed max_mutation_affected_rows 2")),
+        "{expected:?}"
+    );
+
+    let (mut catalog, mut store) = build();
+    let mut staged = stage_unwind_mutations(
+        &rows,
+        "r",
+        &operation,
+        limits,
+        &ledger(16 * 1024 * 1024),
+        None,
+    )
+    .unwrap();
+    let actual = staged
+        .resolve_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
+        .and_then(|_| {
+            let (mutations, _charge) = staged.into_parts();
+            store
+                .commit_mutations_with_limits(&mut catalog, mutations, limits)
+                .map(|summary| summary.rows)
+        })
+        .map_err(|error| error.to_string());
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn secondary_and_fallback_indexed_columns_match_unresolved_commit_on_graph_store() {
+    for merge in [false, true] {
+        for index_alpha in [false, true] {
+            let build = || {
+                let mut catalog = Catalog::default();
+                let mut store = GraphStore::default();
+                if index_alpha {
+                    store
+                        .create_property_index(&mut catalog, "Item", "alpha")
+                        .unwrap();
+                }
+                store
+                    .create_property_index(&mut catalog, "Item", "id")
+                    .unwrap();
+                for id in 0..40_i64 {
+                    let alpha = if index_alpha {
+                        // Non-scalar list value on the first indexed property forces
+                        // `visit_indexed_projected_nodes_by_property_admitted` to return
+                        // `Ok(None)`, verifying fallback to the next indexed column (`id`).
+                        Value::List(vec![Value::Int(id % 3)])
+                    } else {
+                        Value::String(format!("g{}", id % 3))
+                    };
+                    store
+                        .create_node(
+                            &mut catalog,
+                            "Item",
+                            BTreeMap::from([
+                                ("alpha".into(), alpha),
+                                ("id".into(), Value::Int(id)),
+                            ]),
+                        )
+                        .unwrap();
+                }
+                (catalog, store)
+            };
+
+            let alpha_val = |group: i64| {
+                if index_alpha {
+                    Value::List(vec![Value::Int(group)])
+                } else {
+                    Value::String(format!("g{group}"))
+                }
+            };
+            let operation = relationship_for_kind(
+                merge,
+                "Item",
+                &[("alpha", "sa"), ("id", "src")],
+                "Item",
+                &[("alpha", "ta"), ("id", "dst")],
+            );
+            let rows = vec![
+                row(&[
+                    ("sa", alpha_val(0)),
+                    ("src", Value::Int(0)),
+                    ("ta", alpha_val(1)),
+                    ("dst", Value::Int(1)),
+                    ("w", Value::Int(1)),
+                ]),
+                row(&[
+                    ("sa", alpha_val(0)),
+                    ("src", Value::Int(3)),
+                    ("ta", alpha_val(2)),
+                    ("dst", Value::Int(5)),
+                    ("w", Value::Int(2)),
+                ]),
+                // Mismatched `alpha` on an existing `id` must match nothing.
+                row(&[
+                    ("sa", alpha_val(2)),
+                    ("src", Value::Int(0)),
+                    ("ta", alpha_val(1)),
+                    ("dst", Value::Int(1)),
+                    ("w", Value::Int(3)),
+                ]),
+            ];
+
+            let (mut expected_catalog, mut expected_store) = build();
+            let unresolved = materialize_unwind_mutations(
+                &rows,
+                "r",
+                &operation,
+                MutationLimits::default(),
+                None,
+            )
+            .unwrap();
+            let expected = commit(&mut expected_store, &mut expected_catalog, unresolved);
+            assert_eq!(expected.len(), 2, "merge={merge} index_alpha={index_alpha}");
+
+            let (mut catalog, mut store) = build();
+            let mut staged = stage_unwind_mutations(
+                &rows,
+                "r",
+                &operation,
+                MutationLimits::default(),
+                &ledger(16 * 1024 * 1024),
+                None,
+            )
+            .unwrap();
+            let report = staged
+                .resolve_endpoints(
+                    &catalog,
+                    &GraphStoreExecutionAdapter(&store),
+                    MutationLimits::default(),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                (report.patterns, report.index_lookups, report.label_scans),
+                (1, 1, 0),
+                "merge={merge} index_alpha={index_alpha}: {report:?}"
+            );
+            let (mutations, _charge) = staged.into_parts();
+            let actual = commit(&mut store, &mut catalog, mutations);
+            assert_eq!(actual, expected, "merge={merge} index_alpha={index_alpha}");
+        }
+    }
 }

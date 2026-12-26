@@ -32,10 +32,12 @@ use crate::expression::{
 };
 use crate::predicate::property_filter_from_properties;
 
+mod endpoints;
 mod match_set;
 mod preflight;
 mod returns;
 mod staged;
+pub use endpoints::EndpointResolutionReport;
 pub use match_set::{
     affected_rows_exceeded, match_set_account, match_set_row_bytes, resolve_match_set,
     resolve_match_set_with_relationship_merge, MatchSetOutcome, MatchSetRecord,
@@ -46,14 +48,13 @@ pub use preflight::{
     execute_mutation_counted, execute_mutation_with_store,
     execute_mutation_with_store_output_limits, materialize_load_csv_mutations,
     materialize_node_mutation, materialize_unwind_mutations, project_staged_mutation_return_rows,
-    resolve_relationship_merge_endpoints, stage_row_mutations, stage_unwind_mutations,
-    MutationExecution,
+    stage_row_mutations, stage_unwind_mutations, MutationExecution,
 };
 pub use returns::{
     mutation_return_command, mutation_return_staging_limits, project_mutation_plan_return_rows,
     project_mutation_return_rows,
 };
-pub use staged::{EndpointResolutionReport, StagedCharge, StagedMutations};
+pub use staged::{StagedCharge, StagedMutations};
 
 pub fn mutation_returns_rows(plan: &PhysicalPlan) -> bool {
     matches!(
