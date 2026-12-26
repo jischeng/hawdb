@@ -2499,6 +2499,9 @@ fn seeding_estimate(
     rel_properties: &BTreeMap<String, Value>,
     rel_property_in: Option<(&str, &[Value])>,
 ) -> Option<String> {
+    if label.contains(':') {
+        return None;
+    }
     let matching = catalog.estimate_seeded_relationships(rel_type, rel_properties, rel_property_in);
     let nodes = catalog.scan_population(label);
     (matching < nodes).then(|| format!("{matching} estimated of {nodes} nodes"))

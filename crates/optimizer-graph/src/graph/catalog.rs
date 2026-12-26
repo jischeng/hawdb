@@ -594,8 +594,42 @@ impl OptimizerCatalog {
             .collect()
     }
 
+    /// Cardinality estimate for a node label pattern.
+    ///
+    /// Repeated-label patterns (`A:B`) use any-of semantics in execution
+    /// (`label_ids_for_pattern`), so their scan population is approximated by
+    /// the deduplicated sum of constituent label counts (clamped to a minimum
+    /// of 1 because callers divide by `label_count`).
     pub(super) fn label_count(&self, label: &str) -> u64 {
-        self.label_counts.get(label).copied().unwrap_or(1).max(1)
+        if !label.contains(':') {
+            return self.label_counts.get(label).copied().unwrap_or(1).max(1);
+        }
+        const STACK_CAP: usize = 16;
+        let mut stack_seen = [""; STACK_CAP];
+        let mut stack_len = 0usize;
+        let mut heap_seen: Option<std::collections::HashSet<&str>> = None;
+        let mut total = 0u64;
+        for part in label.split(':').filter(|part| !part.is_empty()) {
+            let is_new = if let Some(seen) = heap_seen.as_mut() {
+                seen.insert(part)
+            } else if stack_seen[..stack_len].contains(&part) {
+                false
+            } else if stack_len < STACK_CAP {
+                stack_seen[stack_len] = part;
+                stack_len += 1;
+                true
+            } else {
+                let mut seen = std::collections::HashSet::with_capacity(STACK_CAP * 2);
+                seen.extend(stack_seen);
+                let inserted = seen.insert(part);
+                heap_seen = Some(seen);
+                inserted
+            };
+            if is_new && let Some(&count) = self.label_counts.get(part) {
+                total = total.saturating_add(count);
+            }
+        }
+        total.max(1)
     }
 
     /// Nodes a scan of `label` visits: the label's nodes, or every node for
@@ -1844,6 +1878,126 @@ mod tests {
                 .div_ceil(catalog.rel_property_distinct_count("REL", "code").max(1))
                 .max(1)
                 .saturating_mul(2)
+        );
+    }
+
+    #[test]
+    fn label_count_sums_distinct_labels_in_repeated_label_patterns() {
+        let mut label_counts = BTreeMap::from([
+            ("Post".to_string(), 50),
+            ("Comment".to_string(), 30),
+            ("Zero".to_string(), 0),
+        ]);
+        for i in 0..20_u64 {
+            label_counts.insert(format!("L{i}"), i + 1);
+        }
+        let catalog = OptimizerCatalog::new(
+            OptimizerCatalogIndexes::default(),
+            OptimizerCatalogStatistics {
+                label_counts,
+                ..OptimizerCatalogStatistics::default()
+            },
+        );
+
+        // Single-label fast path preserved.
+        assert_eq!(catalog.label_count(""), 1);
+        assert_eq!(catalog.label_count("Post"), 50);
+        assert_eq!(catalog.label_count("Zero"), 1);
+        assert_eq!(catalog.label_count("Missing"), 1);
+
+        // Multi-label sum & scan_population.
+        assert_eq!(catalog.label_count("Post:Comment"), 80);
+        assert_eq!(catalog.scan_population("Post:Comment"), 80);
+
+        // Duplicate deduplication on stack fast path.
+        assert_eq!(catalog.label_count("Post:Post"), 50);
+        assert_eq!(catalog.label_count("Post:Comment:Post"), 80);
+
+        // Exact STACK_CAP (16) distinct labels plus duplicates stay on stack without spilling.
+        let mut stack_cap_parts: Vec<String> = (0..16).map(|i| format!("L{i}")).collect();
+        stack_cap_parts.push("L0".to_string());
+        stack_cap_parts.push("L15".to_string());
+        assert_eq!(
+            catalog.label_count(&stack_cap_parts.join(":")),
+            (1..=16).sum::<u64>()
+        );
+
+        // Exact spill boundary (17 distinct labels) transitions to HashSet and deduplicates.
+        let mut spill_boundary_parts: Vec<String> = (0..17).map(|i| format!("L{i}")).collect();
+        spill_boundary_parts.push("L0".to_string());
+        spill_boundary_parts.push("L16".to_string());
+        assert_eq!(
+            catalog.label_count(&spill_boundary_parts.join(":")),
+            (1..=17).sum::<u64>()
+        );
+
+        // >16 distinct labels exercising HashSet fallback, including duplicates before and after spill.
+        let mut parts: Vec<String> = (0..20).map(|i| format!("L{i}")).collect();
+        parts.push("L0".to_string());
+        parts.push("L19".to_string());
+        let wide_pattern = parts.join(":");
+        let expected_wide_sum: u64 = (1..=20).sum();
+        assert_eq!(catalog.label_count(&wide_pattern), expected_wide_sum);
+
+        // Partial missing, known zero + positive, all missing, and empty segments.
+        assert_eq!(catalog.label_count("Post:Missing"), 50);
+        assert_eq!(catalog.label_count("Missing:Post"), 50);
+        assert_eq!(catalog.label_count("Post:Zero"), 50);
+        assert_eq!(catalog.label_count("Zero:Post"), 50);
+        assert_eq!(catalog.label_count("M1:M2"), 1);
+        assert_eq!(catalog.label_count(":Post:"), 50);
+        assert_eq!(catalog.label_count("Post::Comment"), 80);
+        assert_eq!(catalog.label_count("::"), 1);
+        assert_eq!(catalog.label_count("Zero:Missing"), 1);
+    }
+
+    #[test]
+    fn label_count_saturates_and_does_not_clamp_to_zero_node_count() {
+        let max_catalog = OptimizerCatalog::new(
+            OptimizerCatalogIndexes::default(),
+            OptimizerCatalogStatistics {
+                label_counts: BTreeMap::from([("A".to_string(), u64::MAX), ("B".to_string(), 10)]),
+                ..OptimizerCatalogStatistics::default()
+            },
+        );
+        assert_eq!(max_catalog.label_count("A:B"), u64::MAX);
+
+        // Fixtures constructed from GraphStatistics::default() set node_count = Some(0).
+        let zero_node_count_catalog = OptimizerCatalog::new(
+            OptimizerCatalogIndexes::default(),
+            OptimizerCatalogStatistics {
+                label_counts: BTreeMap::from([
+                    ("Post".to_string(), 120),
+                    ("Comment".to_string(), 80),
+                ]),
+                ..OptimizerCatalogStatistics::default()
+            }
+            .with_node_count(0),
+        );
+        assert_eq!(zero_node_count_catalog.label_count("Post:Comment"), 200);
+        assert_eq!(zero_node_count_catalog.scan_population("Post:Comment"), 200);
+
+        // Overlapping multi-label nodes can make the summed constituent label
+        // counts exceed total node_count; label_count intentionally keeps the
+        // deduplicated sum as an upper bound rather than clamping to node_count.
+        let overlapping_node_count_catalog = OptimizerCatalog::new(
+            OptimizerCatalogIndexes::default(),
+            OptimizerCatalogStatistics {
+                label_counts: BTreeMap::from([
+                    ("Post".to_string(), 120),
+                    ("Comment".to_string(), 80),
+                ]),
+                ..OptimizerCatalogStatistics::default()
+            }
+            .with_node_count(150),
+        );
+        assert_eq!(
+            overlapping_node_count_catalog.label_count("Post:Comment"),
+            200
+        );
+        assert_eq!(
+            overlapping_node_count_catalog.scan_population("Post:Comment"),
+            200
         );
     }
 }

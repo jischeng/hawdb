@@ -276,10 +276,32 @@ fn undirected_self_loops_and_label_unions_match_the_node_first_expand() {
             "MATCH (s:Entity:Other)-[r:RELATES_TO {offset: 5}]->(t:Entity) RETURN s.id, t.id",
             "MATCH (s:Entity:Other) WITH s MATCH (s)-[r:RELATES_TO {offset: 5}]->(t:Entity) RETURN s.id, t.id",
         ),
+        (
+            "MATCH (s:Entity:Other)-[r:RELATES_TO]->(t:Entity) WHERE r.offset IN [4, 5] RETURN s.id, t.id",
+            "MATCH (s:Entity:Other) WITH s MATCH (s)-[r:RELATES_TO]->(t:Entity) WHERE r.offset IN [4, 5] RETURN s.id, t.id",
+        ),
     ] {
         let expected = rows(&mut db, node_first);
         assert!(!expected.is_empty(), "{node_first}");
         assert_eq!(rows(&mut db, seeded), expected, "{seeded}");
+    }
+    let single_in_plan = explain(
+        &mut db,
+        "MATCH (s:Entity)-[r:RELATES_TO]->(t:Entity) WHERE r.offset IN [4, 5] RETURN s.id, t.id",
+    );
+    assert!(
+        single_in_plan.contains("RelationshipSeededNodeScan"),
+        "{single_in_plan}"
+    );
+    for union_query in [
+        "MATCH (s:Entity:Other)-[r:RELATES_TO {offset: 5}]->(t:Entity) RETURN s.id, t.id",
+        "MATCH (s:Entity:Other)-[r:RELATES_TO]->(t:Entity) WHERE r.offset IN [4, 5] RETURN s.id, t.id",
+    ] {
+        let union_plan = explain(&mut db, union_query);
+        assert!(
+            !union_plan.contains("RelationshipSeededNodeScan"),
+            "{union_query}: {union_plan}"
+        );
     }
 }
 

@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::graph::selected_trace::selected_plan_trace;
+use crate::{OptimizerCatalogIndexes, OptimizerCatalogStatistics};
 use hawdb_plan_cypher::{Aggregation, SortDirection};
 
 fn scan(variable: &str) -> LogicalPlan {
@@ -288,4 +289,165 @@ fn rewriting_post_processor_refreshes_trace_and_fingerprint() {
     );
     assert_ne!(rewritten_trace.selected_plan, baseline_trace.selected_plan);
     assert!(rewritten_trace.selected_plan.contains("Limit"));
+}
+
+#[test]
+fn multi_label_cartesian_product_is_not_treated_as_single_row_leaf() {
+    let catalog = OptimizerCatalog::new(
+        OptimizerCatalogIndexes::default(),
+        OptimizerCatalogStatistics {
+            label_counts: BTreeMap::from([
+                ("Post".to_string(), 100),
+                ("Comment".to_string(), 50),
+                ("Singleton".to_string(), 1),
+            ]),
+            ..OptimizerCatalogStatistics::default()
+        },
+    );
+    let logical = LogicalPlan::NodeCartesianProduct {
+        left: Box::new(LogicalPlan::NodeScan {
+            variable: "p".to_string(),
+            label: "Post:Comment".to_string(),
+        }),
+        right: Box::new(LogicalPlan::NodeScan {
+            variable: "s".to_string(),
+            label: "Singleton".to_string(),
+        }),
+    };
+    let optimizer = CascadesOptimizer::default();
+    let (plan, trace) = optimizer.optimize_with_catalog(&logical, &catalog);
+
+    assert_eq!(trace.selected_plan_cost.estimated_rows, 150);
+    assert!(
+        trace.decisions.iter().any(|decision| {
+            decision.contains("keep NodeCartesianProduct input order")
+                && decision.contains("left_rows=150")
+                && decision.contains("reason=non_single_row_input")
+        }),
+        "decisions={:?}",
+        trace.decisions
+    );
+    assert!(
+        matches!(
+            plan,
+            PhysicalPlan::NodeCartesianProductExec { ref left, ref right }
+                if matches!(left.as_ref(), PhysicalPlan::SeqNodeScan { label, .. } if label == "Post:Comment")
+                && matches!(right.as_ref(), PhysicalPlan::SeqNodeScan { label, .. } if label == "Singleton")
+        ),
+        "plan={plan:?}"
+    );
+}
+
+#[test]
+fn multi_label_source_does_not_emit_relationship_seeded_node_scan() {
+    let catalog = OptimizerCatalog::new(
+        OptimizerCatalogIndexes::default(),
+        OptimizerCatalogStatistics {
+            label_counts: BTreeMap::from([("A".to_string(), 500), ("B".to_string(), 300)]),
+            rel_type_counts: BTreeMap::from([("REL".to_string(), 100)]),
+            rel_property_distinct_counts: BTreeMap::from([(
+                ("REL".to_string(), "k".to_string()),
+                100,
+            )]),
+            ..OptimizerCatalogStatistics::default()
+        }
+        .with_node_count(800),
+    );
+    let optimizer = CascadesOptimizer::default();
+
+    let expand_with_props = |source_label: &str| LogicalPlan::Expand {
+        source_variable: "s".to_string(),
+        source_label: source_label.to_string(),
+        rel_variable: Some("r".to_string()),
+        rel_type: "REL".to_string(),
+        rel_properties: BTreeMap::from([("k".to_string(), Value::Int(5))]),
+        direction: RelationshipDirection::Outgoing,
+        target_variable: "t".to_string(),
+        target_label: "A".to_string(),
+        min_hops: 1,
+        max_hops: 1,
+        optional: false,
+        input: Box::new(LogicalPlan::NodeScan {
+            variable: "s".to_string(),
+            label: source_label.to_string(),
+        }),
+    };
+
+    // Single-label and unlabeled sources still seed when matching (1) < nodes.
+    for label in ["A", ""] {
+        let (plan, _) = optimizer.optimize_with_catalog(&expand_with_props(label), &catalog);
+        assert!(
+            matches!(
+                plan,
+                PhysicalPlan::AdjacencyExpandExec { ref input, .. }
+                    if matches!(input.as_ref(), PhysicalPlan::RelationshipSeededNodeScan { .. })
+            ),
+            "expected seeded scan for label={label:?}, got {plan:?}"
+        );
+    }
+
+    // Multi-label source (:A:B) keeps SeqNodeScan even though matching (1) < A + B (800).
+    let (multi_plan, _) = optimizer.optimize_with_catalog(&expand_with_props("A:B"), &catalog);
+    assert!(
+        matches!(
+            multi_plan,
+            PhysicalPlan::AdjacencyExpandExec { ref input, .. }
+                if matches!(input.as_ref(), PhysicalPlan::SeqNodeScan { label, .. } if label == "A:B")
+        ),
+        "expected SeqNodeScan for :A:B, got {multi_plan:?}"
+    );
+
+    // Relationship-property IN seeding also skips multi-label sources.
+    let expand_with_in = |source_label: &str| LogicalPlan::Filter {
+        predicate: Predicate::PropertyIn {
+            variable: "r".to_string(),
+            property: "k".to_string(),
+            values: vec![Value::Int(1), Value::Int(2)],
+        },
+        input: Box::new(LogicalPlan::Expand {
+            source_variable: "s".to_string(),
+            source_label: source_label.to_string(),
+            rel_variable: Some("r".to_string()),
+            rel_type: "REL".to_string(),
+            rel_properties: BTreeMap::new(),
+            direction: RelationshipDirection::Outgoing,
+            target_variable: "t".to_string(),
+            target_label: "A".to_string(),
+            min_hops: 1,
+            max_hops: 1,
+            optional: false,
+            input: Box::new(LogicalPlan::NodeScan {
+                variable: "s".to_string(),
+                label: source_label.to_string(),
+            }),
+        }),
+    };
+
+    let (single_in_plan, _) = optimizer.optimize_with_catalog(&expand_with_in("A"), &catalog);
+    assert!(
+        matches!(
+            single_in_plan,
+            PhysicalPlan::FilterExec { ref input, .. }
+                if matches!(
+                    input.as_ref(),
+                    PhysicalPlan::AdjacencyExpandExec { input, .. }
+                        if matches!(input.as_ref(), PhysicalPlan::RelationshipSeededNodeScan { .. })
+                )
+        ),
+        "expected seeded IN scan for :A, got {single_in_plan:?}"
+    );
+
+    let (multi_in_plan, _) = optimizer.optimize_with_catalog(&expand_with_in("A:B"), &catalog);
+    assert!(
+        matches!(
+            multi_in_plan,
+            PhysicalPlan::FilterExec { ref input, .. }
+                if matches!(
+                    input.as_ref(),
+                    PhysicalPlan::AdjacencyExpandExec { input, .. }
+                        if matches!(input.as_ref(), PhysicalPlan::SeqNodeScan { label, .. } if label == "A:B")
+                )
+        ),
+        "expected SeqNodeScan for :A:B with IN, got {multi_in_plan:?}"
+    );
 }
