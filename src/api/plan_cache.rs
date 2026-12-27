@@ -259,18 +259,6 @@ pub(super) fn optimized_query_plan_for<S: crate::executor::ExecutionStore>(
     context: PlanCacheContext<'_, S>,
 ) -> Result<OptimizedQueryPlan> {
     hawdb_core::temporal::with_stable_statement_clock(|| {
-        // A statement whose parameters include a map with only `timezone`
-        // may read the clock while binding (`datetime($tz)`), so its plan
-        // must not be replayed with another statement's instant.
-        let cache_mode = if cache_mode == PlanCacheMode::Use
-            && parameters
-                .values()
-                .any(hawdb_core::temporal::is_clock_reading_map)
-        {
-            PlanCacheMode::Bypass(PlanCacheBypassReason::StatementNotCacheable)
-        } else {
-            cache_mode
-        };
         optimized_query_plan_for_pinned(
             cypher_text,
             statement,
@@ -938,7 +926,24 @@ fn access_control_node_predicate(
     }
 }
 
-pub(super) fn statement_uses_plan_cache(statement: &cypher::Statement) -> bool {
+pub(super) fn plan_cache_mode_for_request(
+    optimizer_search: OptimizerSearchDirective,
+    statement: &cypher::Statement,
+    parameters: &BTreeMap<String, Value>,
+) -> PlanCacheMode {
+    if optimizer_search != OptimizerSearchDirective::Auto {
+        PlanCacheMode::Bypass(PlanCacheBypassReason::OptimizerDirective)
+    } else if statement_uses_plan_cache(statement, parameters) {
+        PlanCacheMode::Use
+    } else {
+        PlanCacheMode::Bypass(PlanCacheBypassReason::StatementNotCacheable)
+    }
+}
+
+fn statement_uses_plan_cache(
+    statement: &cypher::Statement,
+    parameters: &BTreeMap<String, Value>,
+) -> bool {
     match statement_body(statement) {
         // Compound reads can contain uncached sources. Keep the whole
         // statement uncached until all branch eligibility checks are shared.
@@ -952,14 +957,20 @@ pub(super) fn statement_uses_plan_cache(statement: &cypher::Statement) -> bool {
                         patterns,
                         predicate,
                         ..
-                    } => determinism::match_is_deterministic(patterns, predicate.as_ref()),
+                    } => determinism::match_is_deterministic_with_params(
+                        patterns,
+                        predicate.as_ref(),
+                        parameters,
+                    ),
                     cypher::ClauseKind::With(projection)
                     | cypher::ClauseKind::Return(projection) => {
-                        determinism::projection_is_deterministic(projection)
+                        determinism::projection_is_deterministic_with_params(projection, parameters)
                     }
                     cypher::ClauseKind::Call { procedure, .. } => match &procedure.kind {
                         cypher::ProcedureCallKind::GraphAlgorithm { options, .. } => {
-                            determinism::graph_options_are_deterministic(options)
+                            determinism::graph_options_are_deterministic_with_params(
+                                options, parameters,
+                            )
                         }
                         cypher::ProcedureCallKind::VectorIndexSearch(_)
                         | cypher::ProcedureCallKind::VectorSearch(_)
@@ -982,7 +993,7 @@ pub(super) fn statement_uses_plan_cache(statement: &cypher::Statement) -> bool {
         }
 
         cypher::Statement::GraphAlgorithm(query) => {
-            determinism::graph_options_are_deterministic(&query.options)
+            determinism::graph_options_are_deterministic_with_params(&query.options, parameters)
         }
         _ => false,
     }

@@ -129,8 +129,13 @@ transaction pin this clock to the transaction start instead (PostgreSQL
 `CURRENT_TIMESTAMP`); Cypher statements in the same transaction keep their own
 statement clock, as in Neo4j. Statements that read the clock while
 planning are non-deterministic and bypass the plan cache: zero-argument calls,
-constructors whose map argument has only `timezone`, and statements whose
-parameters include such a map (`datetime($tz)` with `$tz = {timezone: …}`).
+temporal constructors (`date`, `localtime`, `localdatetime`, `datetime`) whose
+map argument has no non-`NULL` keys other than `timezone` (ASCII
+case-insensitive, matching `construct` key normalization and `NULL`-entry
+skipping), and temporal constructors whose bound parameter arguments produce
+such a map (such as `datetime($tz)` with `$tz = {}`, `{timezone: …}`, or
+`{year: NULL}`, or `datetime({year: $y, timezone: …})` with `$y = NULL`).
+Unrelated map parameters and `duration(...)` maps remain cacheable.
 `CURRENT_TIMESTAMP()`, `timestamp()`, `CAST(x AS TIMESTAMP)` and `date_part`
 keep their `INT64` epoch-nanosecond results for compatibility with existing
 hosts such as Nowledge Mem. `timestamp()` parses ISO strings with optional

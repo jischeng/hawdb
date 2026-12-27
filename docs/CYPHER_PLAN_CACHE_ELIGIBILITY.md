@@ -38,8 +38,11 @@ any excluded clause at any position forces E to false. Inserting or reordering
 allowed clauses preserves eligibility for a nonempty sequence, but does not
 establish that the sequence is a valid Cypher query.
 
-Both the database and read-transaction planning entry points in `src/api/mod.rs`
-use this predicate when optimizer search is Auto. False selects
+The database, read-transaction, and runtime-admission planning entry points
+use `statement_uses_plan_cache` (via `plan_cache_mode_for_request`)
+when optimizer search is Auto, so temporal constructor parameters bound to
+clock-reading maps bypass the cache while unrelated map parameters remain
+cacheable. False selects
 `Bypass(StatementNotCacheable)`. The bypass path in `optimized_query_plan_for`
 records a bypass and returns without cache lookup/admission; the cache-use path
 alone inserts the optimized plan. Non-Auto optimizer directives retain their

@@ -150,13 +150,14 @@ impl TransactionReadDependencies {
     pub(super) fn collect_cypher(
         &mut self,
         statement: &cypher::Statement,
+        parameters: &BTreeMap<String, Value>,
         plan: &PhysicalPlan,
         catalog: &Catalog,
         store: &GraphStore,
     ) -> Result<()> {
         self.ensure_complete()?;
         let result = (|| {
-            if !qualified_cypher(statement_body(statement)) {
+            if !qualified_cypher(statement_body(statement), parameters) {
                 return Err(refusal("unqualified, volatile or external Cypher input"));
             }
             if executor::is_mutation_plan(plan)? {
@@ -221,9 +222,12 @@ impl TransactionReadDependencies {
     }
 }
 
-fn qualified_sets(sets: &[cypher::SetProperty]) -> bool {
-    use super::plan_cache::determinism::value_is_deterministic as deterministic;
+fn qualified_sets(sets: &[cypher::SetProperty], parameters: &BTreeMap<String, Value>) -> bool {
+    use super::plan_cache::determinism::{
+        scalar_is_deterministic_with_params, value_is_deterministic_with_params,
+    };
     use cypher::SetValueExpression as S;
+    let deterministic = |value| value_is_deterministic_with_params(value, parameters);
     sets.iter().all(|set| match &set.value {
         S::Value(value) | S::PropertyAdd { value, .. } => deterministic(value),
         S::CoalesceProperty { default, .. } => deterministic(default),
@@ -237,15 +241,14 @@ fn qualified_sets(sets: &[cypher::SetProperty]) -> bool {
             incoming, preserve, ..
         } => deterministic(incoming) && deterministic(preserve),
         S::Property { .. } | S::DecrementFloorZero { .. } => true,
-        S::Expression(expression) => {
-            super::plan_cache::determinism::scalar_is_deterministic(expression)
-        }
+        S::Expression(expression) => scalar_is_deterministic_with_params(expression, parameters),
     })
 }
 
-fn qualified_cypher(statement: &cypher::Statement) -> bool {
+fn qualified_cypher(statement: &cypher::Statement, parameters: &BTreeMap<String, Value>) -> bool {
     use super::plan_cache::determinism::{
-        match_is_deterministic, projection_is_deterministic, value_is_deterministic,
+        match_is_deterministic_with_params, projection_is_deterministic_with_params,
+        scalar_is_deterministic_with_params, value_is_deterministic_with_params,
     };
     use cypher::{ClauseKind as C, Statement as S};
     match statement {
@@ -255,43 +258,55 @@ fn qualified_cypher(statement: &cypher::Statement) -> bool {
                     patterns,
                     predicate,
                     ..
-                } => match_is_deterministic(patterns, predicate.as_ref()),
+                } => match_is_deterministic_with_params(patterns, predicate.as_ref(), parameters),
                 C::With(projection) | C::Return(projection) => {
-                    projection_is_deterministic(projection)
+                    projection_is_deterministic_with_params(projection, parameters)
                 }
-                C::Create(patterns) => match_is_deterministic(patterns, None),
+                C::Create(patterns) => {
+                    match_is_deterministic_with_params(patterns, None, parameters)
+                }
                 C::Merge {
                     pattern,
                     on_create,
                     on_match,
                 } => {
-                    match_is_deterministic(std::slice::from_ref(pattern), None)
-                        && qualified_sets(on_create)
-                        && qualified_sets(on_match)
+                    match_is_deterministic_with_params(
+                        std::slice::from_ref(pattern),
+                        None,
+                        parameters,
+                    ) && qualified_sets(on_create, parameters)
+                        && qualified_sets(on_match, parameters)
                 }
                 C::CorrelatedCall { .. } => false,
-                C::Set(sets) => qualified_sets(sets),
-                C::For { source, .. } | C::Unwind { source, .. } => value_is_deterministic(source),
+                C::Set(sets) => qualified_sets(sets, parameters),
+                C::For { source, .. } | C::Unwind { source, .. } => {
+                    value_is_deterministic_with_params(source, parameters)
+                }
                 C::UnwindExpression { source, .. } => {
-                    super::plan_cache::determinism::scalar_is_deterministic(source)
+                    scalar_is_deterministic_with_params(source, parameters)
                 }
                 C::Delete { .. } => true,
                 // File contents are external input with no read dependency.
                 C::Call { .. } | C::LoadCsv(_) => false,
             })
         }
-        S::CreateNode(node) => node.properties.values().all(value_is_deterministic),
+        S::CreateNode(node) => node
+            .properties
+            .values()
+            .all(|value| value_is_deterministic_with_params(value, parameters)),
         S::CreateRelationship(rel) | S::MergeRelationship(rel) => rel
             .properties
             .values()
             .chain(rel.source.properties.values())
             .chain(rel.target.properties.values())
-            .all(value_is_deterministic),
+            .all(|value| value_is_deterministic_with_params(value, parameters)),
         S::MergeNode(node) => {
-            node.properties.values().all(value_is_deterministic)
-                && qualified_sets(&node.on_create_sets)
-                && qualified_sets(&node.on_match_sets)
-                && qualified_sets(&node.post_merge_sets)
+            node.properties
+                .values()
+                .all(|value| value_is_deterministic_with_params(value, parameters))
+                && qualified_sets(&node.on_create_sets, parameters)
+                && qualified_sets(&node.on_match_sets, parameters)
+                && qualified_sets(&node.post_merge_sets, parameters)
         }
         S::CreateNodeLabel(_)
         | S::CreateRelationshipType(_)
@@ -373,5 +388,33 @@ mod vector_tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn serializable_qualification_checks_temporal_constructor_parameters() {
+        let mut db = Database::new();
+        db.query("CREATE (:Event {id: 1, at: datetime('2026-10-30T13:00:00Z')})")
+            .unwrap();
+        let concurrent = ConcurrentDatabase::new(db);
+        let options = ConcurrentTransactionOptions::optimistic()
+            .with_isolation(TransactionIsolation::Serializable);
+        let query = "MATCH (e:Event) WHERE e.at < datetime({year: $y, timezone: '+01:00'}) RETURN e.id AS id";
+
+        let mut tx_null = concurrent.begin_transaction(options).unwrap();
+        let err = tx_null
+            .query_with_params(query, &BTreeMap::from([("y".into(), Value::Null)]))
+            .unwrap_err();
+        assert!(
+            matches!(err, HawDBError::TransactionReadDependencyRefused { .. }),
+            "expected serializable refusal for NULL year, got {err:?}"
+        );
+        tx_null.rollback();
+
+        let mut tx_year = concurrent.begin_transaction(options).unwrap();
+        let output = tx_year
+            .query_with_params(query, &BTreeMap::from([("y".into(), Value::Int(2026))]))
+            .unwrap();
+        assert!(output.rows.is_empty());
+        tx_year.commit().unwrap();
     }
 }

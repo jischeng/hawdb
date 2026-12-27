@@ -24,9 +24,9 @@ use crate::temporal::{Date, OffsetDateTime, PlainDateTime, Time, UtcOffset};
 
 use super::parse::{parse_offset, weekday_from_number};
 use super::{
-    parse_date, parse_datetime, parse_duration, parse_local_datetime, parse_local_time, Duration,
-    TemporalError, TemporalKind, TemporalResult, AVERAGE_DAYS_PER_MONTH, NANOS_PER_DAY,
-    NANOS_PER_SECOND,
+    is_timezone_key, parse_date, parse_datetime, parse_duration, parse_local_datetime,
+    parse_local_time, Duration, TemporalError, TemporalKind, TemporalResult,
+    AVERAGE_DAYS_PER_MONTH, NANOS_PER_DAY, NANOS_PER_SECOND,
 };
 use crate::Value;
 
@@ -627,7 +627,7 @@ fn from_map(
     }
     let fields = Fields::new(function, map, &allowed)?;
     let zone = timezone(&fields)?;
-    if fields.values.keys().all(|key| key == "timezone") {
+    if fields.values.keys().all(|key| is_timezone_key(key)) {
         // `date({timezone: '+01:00'})`: the statement clock in that offset.
         return Ok(from_datetime(
             kind,

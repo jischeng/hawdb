@@ -451,12 +451,24 @@ pub fn comparable_ordering(left: &Value, right: &Value) -> Option<Ordering> {
     }
 }
 
+/// Whether `key` is the temporal constructor `timezone` map key (ASCII
+/// case-insensitive, matching `construct::Fields`).
+#[doc(hidden)]
+pub fn is_timezone_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("timezone")
+}
+
 /// Whether `value`, as the argument of a temporal constructor, reads the
-/// statement clock: a map without keys other than `timezone`
-/// (`datetime({timezone: '+01:00'})`).
+/// statement clock: a map whose non-NULL entries contain no key other than
+/// `timezone` (ASCII case-insensitive), matching `construct()` (`{}`,
+/// `{timezone: '+01:00'}`, `{TIMEZONE: '+01:00'}`, `{year: NULL}`,
+/// `{year: NULL, timezone: '+01:00'}`).
 pub fn is_clock_reading_map(value: &Value) -> bool {
     matches!(value, Value::Map(map)
-        if map.keys().all(|key| key.eq_ignore_ascii_case("timezone")))
+        if map
+            .iter()
+            .filter(|(_, entry)| !matches!(entry, Value::Null))
+            .all(|(key, _)| is_timezone_key(key)))
 }
 
 /// Whether `<`, `<=`, `>` and `>=` are undefined (`NULL`) for this pair:

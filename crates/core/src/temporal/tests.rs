@@ -1269,3 +1269,77 @@ fn timestamp_set_operations_preserve_single_instant_gaps() {
     assert_eq!(left.union(&tail).unwrap(), all);
     assert_eq!(tail.difference(&point).unwrap(), right);
 }
+
+#[test]
+fn is_clock_reading_map_matches_constructor_clock_reads() {
+    let earlier = datetime_from_timestamp(1_793_361_600, 0).unwrap(); // 2026-10-30T12:00:00Z
+    let later = datetime_from_timestamp(1_793_448_000, 0).unwrap(); // 2026-10-31T12:00:00Z
+
+    let clock_reading_maps = [
+        map(&[]),
+        map(&[("timezone", Value::String("+01:00".into()))]),
+        map(&[("TIMEZONE", Value::String("+01:00".into()))]),
+        map(&[("TimeZone", Value::String("-05:00".into()))]),
+        map(&[("year", Value::Null)]),
+        map(&[
+            ("year", Value::Null),
+            ("timezone", Value::String("+01:00".into())),
+        ]),
+        map(&[
+            ("year", Value::Null),
+            ("TIMEZONE", Value::String("+01:00".into())),
+        ]),
+    ];
+    for value in &clock_reading_maps {
+        assert!(
+            is_clock_reading_map(value),
+            "expected clock-reading map: {value:?}"
+        );
+        let first = evaluate(DATETIME, std::slice::from_ref(value), earlier).unwrap();
+        let second = evaluate(DATETIME, std::slice::from_ref(value), later).unwrap();
+        assert_ne!(
+            first, second,
+            "expected constructor to read clock for {value:?}"
+        );
+    }
+
+    let deterministic_maps = [
+        map(&[("year", Value::Int(2026))]),
+        map(&[
+            ("year", Value::Int(2026)),
+            ("timezone", Value::String("+01:00".into())),
+        ]),
+        map(&[
+            ("year", Value::Int(2026)),
+            ("month", Value::Null),
+            ("TIMEZONE", Value::String("+01:00".into())),
+        ]),
+        map(&[("epochMillis", Value::Int(0))]),
+    ];
+    for value in &deterministic_maps {
+        assert!(
+            !is_clock_reading_map(value),
+            "expected deterministic map: {value:?}"
+        );
+        let first = evaluate(DATETIME, std::slice::from_ref(value), earlier).unwrap();
+        let second = evaluate(DATETIME, std::slice::from_ref(value), later).unwrap();
+        assert_eq!(
+            first, second,
+            "expected constructor not to read clock for {value:?}"
+        );
+    }
+
+    for non_map in [
+        Value::Null,
+        Value::Int(2026),
+        Value::String("2026-10-30T12:00:00Z".into()),
+        Value::List(vec![]),
+        date("2026-10-30"),
+        duration("P1D"),
+    ] {
+        assert!(
+            !is_clock_reading_map(&non_map),
+            "expected non-map not to be a clock-reading map: {non_map:?}"
+        );
+    }
+}

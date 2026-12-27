@@ -722,13 +722,7 @@ impl RuntimePlanningContext<'_> {
         let optimizer_search =
             query_statement_variables_for_statement(self.system_variables, statement)?
                 .optimizer_search;
-        let cache_mode = if optimizer_search != OptimizerSearchDirective::Auto {
-            PlanCacheMode::Bypass(plan_cache::PlanCacheBypassReason::OptimizerDirective)
-        } else if statement_uses_plan_cache(statement) {
-            PlanCacheMode::Use
-        } else {
-            PlanCacheMode::Bypass(plan_cache::PlanCacheBypassReason::StatementNotCacheable)
-        };
+        let cache_mode = plan_cache_mode_for_request(optimizer_search, statement, parameters);
         optimized_query_plan_for(
             cypher_text,
             statement,

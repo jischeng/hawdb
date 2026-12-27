@@ -993,6 +993,322 @@ fn clock_reading_timezone_maps_are_not_replayed_from_the_plan_cache() {
 }
 
 #[test]
+fn empty_and_unrelated_map_parameters_hit_the_plan_cache() {
+    let mut db = database();
+    db.query("CREATE (:Item {id: 1})").unwrap();
+
+    let empty_map = Value::Map(BTreeMap::new());
+    let tz_map = Value::Map(BTreeMap::from([(
+        "timezone".to_string(),
+        Value::String("+01:00".into()),
+    )]));
+
+    let queries = [
+        (
+            "projected",
+            "MATCH (n:Item) WHERE n.id = $id RETURN n.id AS id, $props AS props",
+            true,
+        ),
+        (
+            "unused",
+            "MATCH (n:Item) WHERE n.id = $id RETURN n.id AS id",
+            false,
+        ),
+        (
+            "with_passthrough",
+            "MATCH (n:Item) WHERE n.id = $id WITH n, $props AS props RETURN n.id AS id, props",
+            true,
+        ),
+    ];
+
+    for (shape, query, expects_props) in queries {
+        for (label, props) in [("empty", &empty_map), ("timezone", &tz_map)] {
+            let args = params(&[("id", Value::Int(1)), ("props", props.clone())]);
+
+            let before = db.plan_cache_stats().unwrap();
+            let first = db.query_with_params(query, &args).unwrap();
+            assert_eq!(first.rows.len(), 1, "{shape}/{label}");
+            assert_eq!(first.rows[0]["id"], Value::Int(1), "{shape}/{label}");
+            if expects_props {
+                assert_eq!(&first.rows[0]["props"], props, "{shape}/{label}");
+            }
+            let after_first = db.plan_cache_stats().unwrap();
+            assert_eq!(
+                after_first.bypasses, before.bypasses,
+                "{shape}/{label}: first call must not bypass plan cache"
+            );
+
+            let second = db.query_with_params(query, &args).unwrap();
+            assert_eq!(second.rows[0]["id"], Value::Int(1), "{shape}/{label}");
+            if expects_props {
+                assert_eq!(&second.rows[0]["props"], props, "{shape}/{label}");
+            }
+            let after_second = db.plan_cache_stats().unwrap();
+            assert_eq!(
+                after_second.hits,
+                after_first.hits + 1,
+                "{shape}/{label}: second call must hit plan cache"
+            );
+            assert_eq!(
+                after_second.bypasses, after_first.bypasses,
+                "{shape}/{label}: second call must not bypass plan cache"
+            );
+
+            let explained = db.explain_query_with_params(query, &args).unwrap();
+            assert_eq!(
+                explained.plan_cache_lookup,
+                PlanCacheLookup::Hit,
+                "{shape}/{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn temporal_constructor_parameter_clock_reads_bypass_while_deterministic_maps_hit_cache() {
+    let mut db = database();
+    db.query("CREATE (:Event {id: 1, at: datetime('2026-10-30T13:00:00Z')})")
+        .unwrap();
+
+    let before_clock = temporal::OffsetDateTime::from_unix_timestamp_nanos(
+        i128::from(1_793_361_600) * 1_000_000_000,
+    )
+    .unwrap(); // 2026-10-30T12:00:00Z
+    let after_clock = temporal::OffsetDateTime::from_unix_timestamp_nanos(
+        i128::from(1_793_448_000) * 1_000_000_000,
+    )
+    .unwrap(); // 2026-10-31T12:00:00Z
+
+    let map = |entries: &[(&str, Value)]| {
+        Value::Map(
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect(),
+        )
+    };
+
+    // 1. All clock-reading map parameter shapes bypass the plan cache and
+    // observe the updated statement clock across calls.
+    let clock_maps = [
+        (
+            "empty",
+            map(&[]),
+            "2026-10-30T12:00:00Z",
+            "2026-10-31T12:00:00Z",
+        ),
+        (
+            "timezone",
+            map(&[("timezone", Value::String("+01:00".into()))]),
+            "2026-10-30T13:00:00+01:00",
+            "2026-10-31T13:00:00+01:00",
+        ),
+        (
+            "TIMEZONE",
+            map(&[("TIMEZONE", Value::String("+01:00".into()))]),
+            "2026-10-30T13:00:00+01:00",
+            "2026-10-31T13:00:00+01:00",
+        ),
+        (
+            "year_null",
+            map(&[("year", Value::Null)]),
+            "2026-10-30T12:00:00Z",
+            "2026-10-31T12:00:00Z",
+        ),
+        (
+            "year_null_timezone",
+            map(&[
+                ("year", Value::Null),
+                ("timezone", Value::String("+01:00".into())),
+            ]),
+            "2026-10-30T13:00:00+01:00",
+            "2026-10-31T13:00:00+01:00",
+        ),
+    ];
+
+    let where_query = "MATCH (e:Event) WHERE e.at < datetime($tz) RETURN e.id AS id";
+    let return_query = "MATCH (_one:One) RETURN datetime($tz) AS dt";
+    for (label, tz_val, expected_before, expected_after) in &clock_maps {
+        let args = params(&[("tz", tz_val.clone())]);
+
+        let stats0 = db.plan_cache_stats().unwrap();
+        let found_before =
+            temporal::with_statement_clock(before_clock, || ids(&mut db, where_query, &args));
+        assert_eq!(found_before, Vec::<Value>::new(), "{label} WHERE before");
+        let found_after =
+            temporal::with_statement_clock(after_clock, || ids(&mut db, where_query, &args));
+        assert_eq!(found_after, vec![Value::Int(1)], "{label} WHERE after");
+        let stats1 = db.plan_cache_stats().unwrap();
+        assert_eq!(
+            stats1.hits, stats0.hits,
+            "{label}: WHERE must not hit cache"
+        );
+        assert_eq!(
+            stats1.bypasses,
+            stats0.bypasses + 2,
+            "{label}: WHERE must bypass cache on both calls"
+        );
+
+        let row_before = temporal::with_statement_clock(before_clock, || {
+            single_row_with(&mut db, return_query, &args)
+        });
+        assert_eq!(
+            row_before["dt"],
+            datetime(expected_before),
+            "{label} RETURN before"
+        );
+        let row_after = temporal::with_statement_clock(after_clock, || {
+            single_row_with(&mut db, return_query, &args)
+        });
+        assert_eq!(
+            row_after["dt"],
+            datetime(expected_after),
+            "{label} RETURN after"
+        );
+        let stats2 = db.plan_cache_stats().unwrap();
+        assert_eq!(
+            stats2.hits, stats1.hits,
+            "{label}: RETURN must not hit cache"
+        );
+        assert_eq!(
+            stats2.bypasses,
+            stats1.bypasses + 2,
+            "{label}: RETURN must bypass cache on both calls"
+        );
+    }
+
+    // 2. Deterministic datetime($tz) map and duration($d) with empty map hit the plan cache.
+    let fixed_dt = params(&[(
+        "tz",
+        map(&[
+            ("year", Value::Int(2026)),
+            ("month", Value::Int(10)),
+            ("day", Value::Int(30)),
+        ]),
+    )]);
+    let stats_before = db.plan_cache_stats().unwrap();
+    let r1 = single_row_with(&mut db, return_query, &fixed_dt);
+    let r2 = single_row_with(&mut db, return_query, &fixed_dt);
+    assert_eq!(r1["dt"], datetime("2026-10-30T00:00:00Z"));
+    assert_eq!(r2["dt"], datetime("2026-10-30T00:00:00Z"));
+    let stats_after = db.plan_cache_stats().unwrap();
+    assert_eq!(stats_after.hits, stats_before.hits + 1);
+    assert_eq!(stats_after.bypasses, stats_before.bypasses);
+
+    let dur_query = "MATCH (_one:One) RETURN duration($d) AS dur";
+    let empty_dur = params(&[("d", map(&[]))]);
+    let stats_before = db.plan_cache_stats().unwrap();
+    let d1 = single_row_with(&mut db, dur_query, &empty_dur);
+    let d2 = single_row_with(&mut db, dur_query, &empty_dur);
+    assert_eq!(d1["dur"], duration("PT0S"));
+    assert_eq!(d2["dur"], duration("PT0S"));
+    let stats_after = db.plan_cache_stats().unwrap();
+    assert_eq!(stats_after.hits, stats_before.hits + 1);
+    assert_eq!(stats_after.bypasses, stats_before.bypasses);
+
+    // 3. Constructor map literal with parameter: hits cache when non-NULL,
+    // bypasses cache and reads fresh clock when NULL.
+    let literal_where =
+        "MATCH (e:Event) WHERE e.at < datetime({year: $y, timezone: '+01:00'}) RETURN e.id AS id";
+    let year_2026 = params(&[("y", Value::Int(2026))]);
+    let year_null = params(&[("y", Value::Null)]);
+
+    let stats_before = db.plan_cache_stats().unwrap();
+    assert_eq!(ids(&mut db, literal_where, &year_2026), Vec::<Value>::new());
+    assert_eq!(ids(&mut db, literal_where, &year_2026), Vec::<Value>::new());
+    let stats_after_2026 = db.plan_cache_stats().unwrap();
+    assert_eq!(stats_after_2026.hits, stats_before.hits + 1);
+    assert_eq!(stats_after_2026.bypasses, stats_before.bypasses);
+
+    let found_before =
+        temporal::with_statement_clock(before_clock, || ids(&mut db, literal_where, &year_null));
+    assert_eq!(found_before, Vec::<Value>::new());
+    let found_after =
+        temporal::with_statement_clock(after_clock, || ids(&mut db, literal_where, &year_null));
+    assert_eq!(found_after, vec![Value::Int(1)]);
+    let stats_after_null = db.plan_cache_stats().unwrap();
+    assert_eq!(stats_after_null.hits, stats_after_2026.hits);
+    assert_eq!(stats_after_null.bypasses, stats_after_2026.bypasses + 2);
+
+    // 4. Missing key on folded date.bounds() yields NULL at planning time, so
+    // the enclosing constructor reads the clock and must bypass the plan cache.
+    let bounds_missing_where =
+        "MATCH (e:Event) WHERE e.at < datetime({year: date.bounds('2026').missing, timezone: '+01:00'}) RETURN e.id AS id";
+    let empty_params = BTreeMap::new();
+    let stats_before_bounds = db.plan_cache_stats().unwrap();
+    let found_before = temporal::with_statement_clock(before_clock, || {
+        ids(&mut db, bounds_missing_where, &empty_params)
+    });
+    assert_eq!(found_before, Vec::<Value>::new());
+    let found_after = temporal::with_statement_clock(after_clock, || {
+        ids(&mut db, bounds_missing_where, &empty_params)
+    });
+    assert_eq!(found_after, vec![Value::Int(1)]);
+    let stats_after_bounds = db.plan_cache_stats().unwrap();
+    assert_eq!(stats_after_bounds.hits, stats_before_bounds.hits);
+    assert_eq!(
+        stats_after_bounds.bypasses,
+        stats_before_bounds.bypasses + 2
+    );
+}
+
+#[test]
+fn read_transaction_plan_cache_scopes_temporal_constructor_maps() {
+    let mut db = database();
+    db.query("CREATE (:Item {id: 1})").unwrap();
+    db.query("CREATE (:Event {id: 1, at: datetime('2026-10-30T13:00:00Z')})")
+        .unwrap();
+
+    let before_clock = temporal::OffsetDateTime::from_unix_timestamp_nanos(
+        i128::from(1_793_361_600) * 1_000_000_000,
+    )
+    .unwrap();
+    let after_clock = temporal::OffsetDateTime::from_unix_timestamp_nanos(
+        i128::from(1_793_448_000) * 1_000_000_000,
+    )
+    .unwrap();
+
+    let mut tx = db.begin_read_transaction().unwrap();
+    let empty_props = params(&[
+        ("id", Value::Int(1)),
+        ("props", Value::Map(BTreeMap::new())),
+    ]);
+    let item_query = "MATCH (n:Item) WHERE n.id = $id RETURN n.id AS id, $props AS props";
+
+    let stats0 = tx.plan_cache_stats();
+    let r1 = tx.query_with_params(item_query, &empty_props).unwrap();
+    let r2 = tx.query_with_params(item_query, &empty_props).unwrap();
+    assert_eq!(r1.rows[0]["props"], Value::Map(BTreeMap::new()));
+    assert_eq!(r2.rows[0]["props"], Value::Map(BTreeMap::new()));
+    let stats1 = tx.plan_cache_stats();
+    assert_eq!(stats1.hits, stats0.hits + 1);
+    assert_eq!(stats1.bypasses, stats0.bypasses);
+
+    let where_query = "MATCH (e:Event) WHERE e.at < datetime($tz) RETURN e.id AS id";
+    for tz in [
+        Value::Map(BTreeMap::new()),
+        Value::Map(BTreeMap::from([(
+            "TIMEZONE".to_string(),
+            Value::String("+01:00".into()),
+        )])),
+    ] {
+        let args = params(&[("tz", tz)]);
+        let before_stats = tx.plan_cache_stats();
+        let found_before = temporal::with_statement_clock(before_clock, || {
+            tx.query_with_params(where_query, &args).unwrap()
+        });
+        assert!(found_before.rows.is_empty());
+        let found_after = temporal::with_statement_clock(after_clock, || {
+            tx.query_with_params(where_query, &args).unwrap()
+        });
+        assert_eq!(column(&found_after, "id"), vec![Value::Int(1)]);
+        let after_stats = tx.plan_cache_stats();
+        assert_eq!(after_stats.hits, before_stats.hits);
+        assert_eq!(after_stats.bypasses, before_stats.bypasses + 2);
+    }
+}
+
+#[test]
 fn fuzzy_date_bounds_fold_cache_by_exact_value_and_prune_source_segments() {
     let mut db = database();
     let q1 = params(&[("q", Value::String("2024-Q1".into()))]);

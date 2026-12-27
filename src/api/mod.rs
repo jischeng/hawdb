@@ -59,7 +59,7 @@ use crate::value::Value;
 use canonical_snapshot::export_canonical_graph_snapshot_for;
 use explain::{empty_read_execution_profile, explain_analyze_output_row, explain_output_row};
 use plan_cache::{
-    optimized_query_plan_for, statement_uses_plan_cache, OptimizedQueryPlan,
+    optimized_query_plan_for, plan_cache_mode_for_request, OptimizedQueryPlan,
     OptimizerEnvironmentKey, OptimizerPlanningCache, PlanCache, PlanCacheContext, PlanCacheMode,
     PlanTraceMode, DEFAULT_PLAN_CACHE_MAX_ENTRIES,
 };

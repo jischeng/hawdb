@@ -330,6 +330,7 @@ pub(super) fn execute_graph_transaction_plan(
     if let Some(dependencies) = read_dependencies {
         dependencies.collect_cypher(
             statement,
+            parameters,
             &optimized.physical_plan,
             transaction.catalog(),
             transaction.store(),

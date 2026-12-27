@@ -312,6 +312,7 @@ fn parameter_binding_cache_evicts_shapes_under_concurrent_churn() {
 
 #[test]
 fn plan_cache_rejects_volatile_values_in_read_expressions() {
+    let empty = BTreeMap::new();
     for query in [
         "MATCH (n:Item) RETURN [CURRENT_TIMESTAMP()] AS values",
         "MATCH (n:Item) RETURN CASE WHEN true THEN timestamp(CURRENT_TIMESTAMP()) ELSE 0 END AS now",
@@ -324,17 +325,22 @@ fn plan_cache_rejects_volatile_values_in_read_expressions() {
         "MATCH (n:Item) WITH CASE WHEN true THEN CURRENT_TIMESTAMP() ELSE 0 END AS now RETURN now",
         "MATCH (n:Item) RETURN n.id LIMIT CURRENT_TIMESTAMP()",
         "CALL page_rank('g', maxIterations := CURRENT_TIMESTAMP()) RETURN node, rank",
+        "MATCH (n:Item) RETURN datetime({}) AS now",
+        "MATCH (n:Item) RETURN datetime({TIMEZONE: '+01:00'}) AS now",
+        "MATCH (n:Item) RETURN datetime({year: NULL, timezone: '+01:00'}) AS now",
     ] {
         let statement = cypher::parse(query).unwrap_or_else(|error| panic!("{query}: {error}"));
-        assert!(!statement_uses_plan_cache(&statement), "{query}");
+        assert!(!statement_uses_plan_cache(&statement, &empty), "{query}");
     }
     for query in [
         "MATCH (n:Item) RETURN CASE WHEN true THEN timestamp($now) ELSE 0 END AS now",
         "MATCH (n:Item) RETURN 'CURRENT_TIMESTAMP()' AS value",
         "MATCH (n:Item) WHERE n.id = timestamp($now) RETURN n.id",
+        "MATCH (n:Item) RETURN duration({}) AS zero",
+        "MATCH (n:Item) RETURN datetime({year: $y, timezone: '+01:00'}) AS dt",
     ] {
         let statement = cypher::parse(query).unwrap_or_else(|error| panic!("{query}: {error}"));
-        assert!(statement_uses_plan_cache(&statement), "{query}");
+        assert!(statement_uses_plan_cache(&statement, &empty), "{query}");
     }
 }
 
@@ -1209,6 +1215,7 @@ fn creation_planning_reports_shape_and_preserves_optimizer_directives() {
 
 #[test]
 fn pipeline_plan_cache_preserves_legacy_eligibility() {
+    let empty = BTreeMap::new();
     for (query, expected) in [
         ("MATCH (n:Item) RETURN n.id", true),
         ("CALL page_rank('g') RETURN node, rank", true),
@@ -1229,12 +1236,12 @@ fn pipeline_plan_cache_preserves_legacy_eligibility() {
         let pipeline =
             cypher::Statement::Pipeline(Box::new(cypher::parse_pipeline(query).unwrap()));
         assert_eq!(
-            statement_uses_plan_cache(&legacy),
+            statement_uses_plan_cache(&legacy, &empty),
             expected,
             "legacy: {query}"
         );
         assert_eq!(
-            statement_uses_plan_cache(&pipeline),
+            statement_uses_plan_cache(&pipeline, &empty),
             expected,
             "pipeline: {query}"
         );
@@ -1243,7 +1250,7 @@ fn pipeline_plan_cache_preserves_legacy_eligibility() {
             statement: pipeline,
         }));
         assert_eq!(
-            statement_uses_plan_cache(&wrapped),
+            statement_uses_plan_cache(&wrapped, &empty),
             expected,
             "wrapped: {query}"
         );
@@ -1252,13 +1259,15 @@ fn pipeline_plan_cache_preserves_legacy_eligibility() {
 
 #[test]
 fn pipeline_plan_cache_checks_every_clause() {
+    let empty_params = BTreeMap::new();
     let read = cypher::parse_pipeline(
         "MATCH (n:Item) OPTIONAL MATCH (n)-[:LINK]->(m:Item) WITH n WITH n RETURN n.id",
     )
     .unwrap();
-    assert!(statement_uses_plan_cache(&cypher::Statement::Pipeline(
-        Box::new(read.clone())
-    )));
+    assert!(statement_uses_plan_cache(
+        &cypher::Statement::Pipeline(Box::new(read.clone())),
+        &empty_params,
+    ));
     for query in [
         "UNWIND [1] AS id RETURN id",
         "CREATE (:Item)",
@@ -1275,16 +1284,20 @@ fn pipeline_plan_cache_checks_every_clause() {
             let mut pipeline = read.clone();
             pipeline.clauses.insert(position, clause.clone());
             assert!(
-                !statement_uses_plan_cache(&cypher::Statement::Pipeline(Box::new(pipeline))),
+                !statement_uses_plan_cache(
+                    &cypher::Statement::Pipeline(Box::new(pipeline)),
+                    &empty_params,
+                ),
                 "{query} at {position}"
             );
         }
     }
     let mut empty = read;
     empty.clauses.clear();
-    assert!(!statement_uses_plan_cache(&cypher::Statement::Pipeline(
-        Box::new(empty)
-    )));
+    assert!(!statement_uses_plan_cache(
+        &cypher::Statement::Pipeline(Box::new(empty)),
+        &empty_params,
+    ));
 }
 
 fn unique_test_dir(name: &str) -> std::path::PathBuf {
